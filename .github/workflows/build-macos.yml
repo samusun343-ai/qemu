@@ -25,8 +25,8 @@ permissions:
 
 jobs:
   build:
-    name: qemu-system-arm (macos-14, arm64, Homebrew)
-    runs-on: macos-14
+    name: qemu-system-arm (macos-15, arm64, Homebrew)
+    runs-on: macos-15
     steps:
       - name: Check out source
         uses: actions/checkout@v4
