@@ -134,24 +134,30 @@ jobs:
           test -n "$SHR"
           cp -r "$SHR" "$ART/"
           # Copy the MinGW runtime DLLs the executable depends on.
+          # ntldd prints Windows paths with backslashes; normalize
+          # before grepping, and always merge the core fallback set
+          # (a partial ntldd result must not suppress it: the first
+          # packaged build's exe failed to start in the sanity step
+          # because its DLL set was incomplete).
           cd "$ART"
           for dll in $(ntldd -R qemu-system-arm.exe 2>/dev/null | \
+                       tr '\\' '/' | \
                        grep -oE '/mingw64/bin/[^ ]+\.dll' | sort -u); do
             cp "$dll" . || true
           done
-          # ntldd may be unavailable; fall back to the common set.
-          if ! ls *.dll >/dev/null 2>&1; then
-            for dll in libglib-2.0-0.dll libgobject-2.0-0.dll \
-                       libgio-2.0-0.dll libpixman-1-0.dll libpng16-16.dll \
-                       libgtk-3-0.dll libgdk-3-0.dll libatk-1.0-0.dll \
-                       libcairo-2.dll libpango-1.0-0.dll \
-                       libgdk_pixbuf-2.0-0.dll libintl-8.dll \
-                       libiconv-2.dll libffi-8.dll libpcre2-8-0.dll \
-                       zlib1.dll libnettle-8.dll libhogweed-6.dll \
-                       libgmp-10.dll SDL2.dll; do
-              cp "/mingw64/bin/$dll" . 2>/dev/null || true
-            done
-          fi
+          for dll in libglib-2.0-0.dll libgobject-2.0-0.dll \
+                     libgio-2.0-0.dll libpixman-1-0.dll libpng16-16.dll \
+                     libgtk-3-0.dll libgdk-3-0.dll libatk-1.0-0.dll \
+                     libcairo-2.dll libpango-1.0-0.dll \
+                     libgdk_pixbuf-2.0-0.dll libintl-8.dll \
+                     libiconv-2.dll libffi-8.dll libpcre2-8-0.dll \
+                     zlib1.dll libnettle-8.dll libhogweed-6.dll \
+                     libgmp-10.dll SDL2.dll libepoxy-0.dll \
+                     libharfbuzz-0.dll libfribidi-0.dll libgraphite2.dll \
+                     libthai-0.dll libdatrie-1.dll libX11-6.dll; do
+            cp "/mingw64/bin/$dll" . 2>/dev/null || true
+          done
+          ls *.dll | wc -l
           cat > README.txt <<'EOF'
           SHARP Brain QEMU - qemu-system-arm (Windows x86_64 build)
 
@@ -173,7 +179,9 @@ jobs:
         shell: cmd
         run: |
           cd /d "%GITHUB_WORKSPACE%\artifact\qemu-system-arm-brain-windows-x86_64"
+          dir *.dll | findstr /C:"File(s)"
           qemu-system-arm.exe --version
+          if errorlevel 1 echo QEMU_VERSION_FAILED
           qemu-system-arm.exe -M help | findstr /C:"pw-sh6" /C:"pw-aj2" /C:"pw-aj1"
 
       - name: Upload artifact
