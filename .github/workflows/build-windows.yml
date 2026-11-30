@@ -99,7 +99,7 @@ jobs:
       - name: Build
         run: |
           cd build
-          ninja qemu-system-arm 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build.log"
+          ninja qemu-system-arm.exe 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build.log"
 
       - name: Surface build errors as annotations
         if: failure()
