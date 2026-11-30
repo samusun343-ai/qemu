@@ -43,6 +43,7 @@ jobs:
           cd build
           ../configure \
             --target-list=arm-softmmu \
+            --prefix=/usr/local \
             --disable-werror \
             --disable-docs \
             --disable-tools \
