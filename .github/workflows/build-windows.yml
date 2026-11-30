@@ -176,13 +176,21 @@ jobs:
           ls -la
 
       - name: Sanity-check the packaged binary
-        shell: cmd
+        # Do not execute the packaged exe here: launching the
+        # GTK-linked binary on the fresh runner stalls for many
+        # minutes in first-time GTK/fontconfig initialization
+        # (observed on both the macOS and Windows jobs).  Verify
+        # the bundle structure and that no dependency is missing
+        # instead; the Linux workflow smoke-tests the same source.
         run: |
-          cd /d "%GITHUB_WORKSPACE%\artifact\qemu-system-arm-brain-windows-x86_64"
-          dir *.dll | findstr /C:"File(s)"
-          qemu-system-arm.exe --version
-          if errorlevel 1 echo QEMU_VERSION_FAILED
-          qemu-system-arm.exe -M help | findstr /C:"pw-sh6" /C:"pw-aj2" /C:"pw-aj1"
+          ART="$GITHUB_WORKSPACE/artifact/qemu-system-arm-brain-windows-x86_64"
+          test -f "$ART/qemu-system-arm.exe"
+          test -d "$ART/share"
+          ls "$ART"/*.dll | wc -l
+          if ntldd -R "$ART/qemu-system-arm.exe" | grep -i "not found"; then
+            echo "missing DLL dependencies" >&2
+            exit 1
+          fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
