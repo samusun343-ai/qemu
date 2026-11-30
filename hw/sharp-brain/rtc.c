@@ -351,7 +351,18 @@ static void rtc_reset(DeviceState *dev)
      */
     if (!s->powered) {
         s->sec_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-        s->epoch_seconds = RTC_DEFAULT_EPOCH_SECONDS;
+        /*
+         * The counter lives in the battery-backed always-on domain:
+         * on the real unit it is set once by the user and then keeps
+         * running across power cycles, so a cold start never sees the
+         * unset (epoch 0) value on a device that has been through its
+         * first-run setup.  Seed it from the host wall clock, the way
+         * QEMU's PC RTC is seeded, so the guest clock is valid at
+         * every launch; the guest can still overwrite it by writing
+         * HW_RTC_SECONDS.
+         */
+        s->epoch_seconds =
+            (uint64_t)(qemu_clock_get_ns(QEMU_CLOCK_HOST) / 1000000000);
         s->ms_base_ns = s->sec_base_ns;
         s->ms_offset = 0;
         /*
