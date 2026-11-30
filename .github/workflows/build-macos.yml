@@ -47,7 +47,7 @@ jobs:
             --disable-docs \
             --disable-tools \
             --disable-guest-agent \
-            --enable-fdt=system \
+            --enable-fdt=internal \
             --enable-nettle \
             --disable-gcrypt \
             --disable-gnutls \
