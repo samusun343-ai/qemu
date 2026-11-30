@@ -187,10 +187,10 @@ jobs:
           test -f "$ART/qemu-system-arm.exe"
           test -d "$ART/share"
           ls "$ART"/*.dll | wc -l
-          # ext-ms-win-*/api-ms-win-* are API-set pseudo-DLLs that
-          # ntldd always reports as "not found"; they are not files.
+          # ext-ms-*/api-ms-* are API-set pseudo-DLLs that ntldd
+          # always reports as "not found"; they are not files.
           if ntldd -R "$ART/qemu-system-arm.exe" | grep -i "not found" | \
-             grep -vE "ext-ms-win-|api-ms-win-"; then
+             grep -vE "ext-ms-|api-ms-"; then
             echo "missing DLL dependencies" >&2
             exit 1
           fi
