@@ -46,7 +46,6 @@ jobs:
             mingw-w64-x86_64-python
             mingw-w64-x86_64-glib2
             mingw-w64-x86_64-pixman
-            mingw-w64-x86_64-dtc
             mingw-w64-x86_64-nettle
             mingw-w64-x86_64-zlib
             mingw-w64-x86_64-libpng
@@ -70,7 +69,7 @@ jobs:
             --disable-docs \
             --disable-tools \
             --disable-guest-agent \
-            --enable-fdt=system \
+            --enable-fdt=internal \
             --enable-nettle \
             --disable-gcrypt \
             --disable-gnutls \
