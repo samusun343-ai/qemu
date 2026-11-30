@@ -55,6 +55,7 @@ jobs:
             mingw-w64-x86_64-meson
             mingw-w64-x86_64-ninja
             git
+            diffutils
 
       # meson and ninja come from the MSYS2 packages installed above
       # (the MSYS2 python has no pip module).
