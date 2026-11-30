@@ -830,27 +830,78 @@ static void bootrom_publish_region_adjusts(void)
             continue;
         }
 
-        /* filesystem boot sector at the table start: its total size */
-        total = lduw_le_p(&sec[19]);
-        if (total == 0) {
-            total = ldl_le_p(&sec[32]);
-        }
-        if (total <= length) {
-            continue;   /* the table view already covers the filesystem */
-        }
-
         /* a store wrapper MBR in the sector just before it? */
         if (!bootrom_pread((uint64_t)(start - 1) * 512, sizeof(prev),
                            prev)) {
             continue;
         }
-        for (i = 0; i < 4; i++) {
-            if (bootrom_mbr_entry(prev, i, &es, &ec) &&
-                es == 1 && ec == total) {
-                wrapped = true;
-                break;
+
+        /*
+         * Layout A: the filesystem boot sector sits at the table
+         * start and the wrapper MBR's partition covers it exactly
+         * (partition start 1, count == the filesystem's declared
+         * total).  The store spans [start - 1, start + total).
+         */
+        total = lduw_le_p(&sec[19]);
+        if (total == 0) {
+            total = ldl_le_p(&sec[32]);
+        }
+        if (total > length) {
+            for (i = 0; i < 4; i++) {
+                if (bootrom_mbr_entry(prev, i, &es, &ec) &&
+                    es == 1 && ec == total) {
+                    wrapped = true;
+                    break;
+                }
             }
         }
+
+        /*
+         * Layout B: after the guest's first-run initialisation has
+         * recreated the store through its partition manager, the
+         * store is an extended-partition chain: the wrapper MBR's
+         * partition (start 1, count ec) points at an EBR in the
+         * table-start sector, whose own entry (start 1, count ==
+         * the filesystem total) points at the filesystem boot
+         * sector one sector later.  The store still spans
+         * [start - 1, start + ec), so the same adjustment applies;
+         * without recognising this layout the derivation finds no
+         * filesystem at the table start, publishes nothing, and
+         * every later boot misreads the store and replays the
+         * first-run initialisation dialog.
+         */
+        if (!wrapped) {
+            uint8_t fs[512];
+            uint32_t xs, xc;
+            bool ebr = false;
+
+            for (i = 0; i < 4; i++) {
+                if (bootrom_mbr_entry(sec, i, &xs, &xc) && xs == 1) {
+                    ebr = true;
+                    break;
+                }
+            }
+            if (ebr && bootrom_pread((uint64_t)(start + 1) * 512,
+                                     sizeof(fs), fs)) {
+                total = lduw_le_p(&fs[19]);
+                if (total == 0) {
+                    total = ldl_le_p(&fs[32]);
+                }
+                if (total > 0 && total + 1 > length) {
+                    for (i = 0; i < 4; i++) {
+                        if (bootrom_mbr_entry(prev, i, &es, &ec) &&
+                            es == 1 && ec == total + 1) {
+                            wrapped = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (wrapped) {
+                total = ec;   /* store length becomes ec + 1 below */
+            }
+        }
+
         if (!wrapped) {
             continue;
         }
