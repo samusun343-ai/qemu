@@ -132,6 +132,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "system/runstate.h"
 #include "standard-headers/linux/input-event-codes.h"
 #include "ui/console.h"
 #include "ui/input.h"
@@ -1043,6 +1044,16 @@ static void brain_kbd_event(DeviceState *dev, QemuConsole *src,
 
     if (key >= KEY_CNT) {
         return;
+    }
+
+    if (down) {
+        /*
+         * A key press wakes the real device from its stay-off
+         * suspend state; mirror that (and hw/input/ps2.c) so a GUI
+         * user can revive a VM stopped in RUN_STATE_SUSPENDED
+         * without the monitor.  No-op unless suspended.
+         */
+        qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER, NULL);
     }
 
     /*

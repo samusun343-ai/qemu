@@ -27,6 +27,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "system/runstate.h"
 #include "ui/console.h"
 #include "ui/input.h"
 #include "hw/core/irq.h"
@@ -332,6 +333,21 @@ static void lradc_input_event(DeviceState *dev, QemuConsole *src,
     switch (evt->type) {
     case INPUT_EVENT_KIND_BTN:
         if (evt->btn.button == INPUT_BUTTON_LEFT) {
+            if (evt->btn.down) {
+                /*
+                 * A pen press is a wakeup source on the real device:
+                 * when the guest has powered down into the stay-off
+                 * suspend state the VM stops in RUN_STATE_SUSPENDED
+                 * and, without this, a GUI user has no way to bring
+                 * it back short of the monitor's system_wakeup (the
+                 * machine's wakeup notifier performs the guest's
+                 * cold/resume reset).  Mirror hw/input/ps2.c and
+                 * request a wakeup on pen down; the call is a no-op
+                 * unless the VM is suspended.
+                 */
+                qemu_system_wakeup_request(QEMU_WAKEUP_REASON_OTHER,
+                                           NULL);
+            }
             s->touch_down = evt->btn.down;
         }
         break;
