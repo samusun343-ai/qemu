@@ -120,10 +120,16 @@ jobs:
           DESTDIR="$PWD/pkg" ninja install
           ART="$GITHUB_WORKSPACE/artifact/qemu-system-arm-brain-windows-x86_64"
           mkdir -p "$ART/share"
-          cp pkg/mingw64/bin/qemu-system-arm.exe "$ART/" 2>/dev/null || \
-            cp pkg/usr/local/bin/qemu-system-arm.exe "$ART/"
-          cp -r pkg/mingw64/share/qemu "$ART/share/" 2>/dev/null || \
-            cp -r pkg/usr/local/share/qemu "$ART/share/"
+          # The DESTDIR layout depends on how the MSYS2 shell
+          # resolves the install prefix (pkg/mingw64/...,
+          # pkg/usr/local/... or pkg/<msys64-root>/usr/local/...);
+          # locate the installed files instead of guessing.
+          EXE=$(find pkg -name qemu-system-arm.exe | head -1)
+          test -n "$EXE"
+          cp "$EXE" "$ART/"
+          SHR=$(find pkg -type d -name qemu -path '*share*' | head -1)
+          test -n "$SHR"
+          cp -r "$SHR" "$ART/share/"
           # Copy the MinGW runtime DLLs the executable depends on.
           cd "$ART"
           for dll in $(ntldd -R qemu-system-arm.exe 2>/dev/null | \
