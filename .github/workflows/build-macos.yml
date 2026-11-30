@@ -1,0 +1,147 @@
+# Build qemu-system-arm (with the SHARP Brain machines) for macOS
+# (Apple Silicon) using Homebrew on a GitHub-hosted macOS runner.
+#
+# The binary is dynamically linked against the Homebrew libraries;
+# the packaging step rewrites the load paths of the bundled copies
+# with dylibbundler so the package runs without a Homebrew install:
+#
+#   bin/qemu-system-arm   Mach-O executable
+#   lib/                  bundled dylibs (load paths rewritten)
+#   share/qemu/           data files (keymaps, firmware blobs)
+#
+# The executable finds its data files relative to its own location,
+# exactly like the Linux packages.
+
+name: Build macOS (sharp-brain)
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [brain]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: qemu-system-arm (macos-14, arm64, Homebrew)
+    runs-on: macos-14
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          brew update
+          brew install pkg-config glib pixman dtc nettle zlib \
+            gtk+3 sdl2 meson ninja dylibbundler
+
+      - name: Configure (dynamic, GTK, arm-softmmu only)
+        run: |
+          mkdir build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --disable-werror \
+            --disable-docs \
+            --disable-tools \
+            --disable-guest-agent \
+            --enable-fdt=system \
+            --enable-nettle \
+            --disable-gcrypt \
+            --disable-gnutls \
+            --disable-slirp \
+            --disable-capstone \
+            --enable-gtk \
+            --enable-sdl \
+            --disable-vte \
+            --disable-spice \
+            --disable-opengl \
+            --disable-virglrenderer \
+            --disable-xen \
+            --disable-tpm \
+            --disable-smartcard \
+            --disable-curl \
+            --disable-libssh \
+            --disable-libnfs \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-brlapi \
+            --disable-seccomp \
+            --disable-zstd \
+            --disable-lzo \
+            --disable-snappy
+
+      - name: Build
+        run: |
+          cd build
+          set -o pipefail
+          ninja qemu-system-arm 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build.log"
+
+      - name: Surface build errors as annotations
+        if: failure()
+        run: |
+          LOG="$GITHUB_WORKSPACE/ninja-build.log"
+          if [ -f "$LOG" ]; then
+            grep -E 'error:|FAILED|undefined reference' "$LOG" | head -20 |
+            while IFS= read -r line; do
+              echo "::error::$(printf '%s' "$line" | tr -d '%' | cut -c1-240)"
+            done
+          fi
+          true
+
+      - name: Package artifact (binary + bundled dylibs + data files)
+        run: |
+          cd build
+          DESTDIR="$PWD/pkg" ninja install
+          ART="$GITHUB_WORKSPACE/artifact/qemu-system-arm-brain-macos-arm64"
+          mkdir -p "$ART/bin" "$ART/share"
+          cp pkg/usr/local/bin/qemu-system-arm "$ART/bin/"
+          cp -r pkg/usr/local/share/qemu "$ART/share/"
+          dylibbundler -od -b \
+            -x "$ART/bin/qemu-system-arm" \
+            -d "$ART/lib" -p @executable_path/../lib
+          cat > "$ART/README.txt" <<'EOF'
+          SHARP Brain QEMU - qemu-system-arm (macOS arm64 build)
+
+          Machines: pw-sh6 (alias: sharp-brain), pw-aj2, pw-aj1
+
+          Run bin/qemu-system-arm in place; it locates the bundled
+          data files in ../share/qemu relative to the executable and
+          loads the bundled dylibs in ../lib.
+
+          Example (PW-SH6/PW-AJ2 eMMC image, read-only boot):
+            ./bin/qemu-system-arm -M pw-sh6 \
+              -drive if=sd,index=0,file=emmc.img,format=raw,snapshot=on
+
+          A GTK window opens.  The mouse works as the touch pen.
+          The binary is unsigned; on first run macOS Gatekeeper may
+          ask you to allow it (right-click > Open).
+          EOF
+          ls -laR "$ART" | head -50
+
+      - name: Sanity-check the packaged binary
+        run: |
+          ART="$GITHUB_WORKSPACE/artifact/qemu-system-arm-brain-macos-arm64"
+          file "$ART/bin/qemu-system-arm"
+          "$ART/bin/qemu-system-arm" --version
+          "$ART/bin/qemu-system-arm" -M help | grep -E 'pw-sh6|pw-aj2|pw-aj1|sharp-brain'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-system-arm-brain-macos-arm64
+          path: artifact/qemu-system-arm-brain-macos-arm64
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-macos
+          path: |
+            build/meson-logs
+            build/config-host.mak
+            ninja-build.log
+          if-no-files-found: ignore

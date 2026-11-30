@@ -1,0 +1,185 @@
+# Build qemu-system-arm (with the SHARP Brain machines) for Windows
+# x86_64 using MSYS2/MinGW-w64 on a GitHub-hosted Windows runner.
+#
+# The binary is dynamically linked against the MSYS2 MinGW runtime
+# libraries; the packaging step copies the DLLs the executable needs
+# next to it, together with QEMU's data files in the standard
+# relocatable layout:
+#
+#   qemu-system-arm.exe   MinGW executable
+#   *.dll                 runtime libraries it loads
+#   share/qemu/           data files (keymaps, firmware blobs)
+#
+# so the executable finds its data files relative to its own
+# location, exactly like the Linux packages.
+
+name: Build Windows (sharp-brain)
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  push:
+    branches: [brain]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: qemu-system-arm (windows-2022, x86_64, MSYS2 MinGW64)
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 (MinGW64 toolchain and libraries)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-pixman
+            mingw-w64-x86_64-dtc
+            mingw-w64-x86_64-nettle
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-gtk3
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-ntldd
+
+      - name: Install meson and ninja
+        # Versions match the Linux workflow (QEMU needs meson >= 1.5.0).
+        run: |
+          python -m pip install --break-system-packages \
+            'meson==1.12.1' 'ninja==1.13.2'
+
+      - name: Configure (dynamic, GTK, arm-softmmu only)
+        run: |
+          mkdir build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --disable-werror \
+            --disable-docs \
+            --disable-tools \
+            --disable-guest-agent \
+            --enable-fdt=system \
+            --enable-nettle \
+            --disable-gcrypt \
+            --disable-gnutls \
+            --disable-slirp \
+            --disable-capstone \
+            --enable-gtk \
+            --enable-sdl \
+            --disable-vte \
+            --disable-spice \
+            --disable-opengl \
+            --disable-virglrenderer \
+            --disable-xen \
+            --disable-tpm \
+            --disable-smartcard \
+            --disable-curl \
+            --disable-libssh \
+            --disable-libnfs \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-brlapi \
+            --disable-seccomp \
+            --disable-zstd \
+            --disable-lzo \
+            --disable-snappy
+
+      - name: Build
+        run: |
+          cd build
+          ninja qemu-system-arm 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build.log"
+
+      - name: Surface build errors as annotations
+        if: failure()
+        run: |
+          LOG="$GITHUB_WORKSPACE/ninja-build.log"
+          if [ -f "$LOG" ]; then
+            grep -E 'error:|FAILED|undefined reference' "$LOG" | head -20 |
+            while IFS= read -r line; do
+              echo "::error::$(printf '%s' "$line" | tr -d '%' | cut -c1-240)"
+            done
+          fi
+          true
+
+      - name: Package artifact (exe + DLLs + data files)
+        run: |
+          cd build
+          DESTDIR="$PWD/pkg" ninja install
+          ART="$GITHUB_WORKSPACE/artifact/qemu-system-arm-brain-windows-x86_64"
+          mkdir -p "$ART/share"
+          cp pkg/mingw64/bin/qemu-system-arm.exe "$ART/" 2>/dev/null || \
+            cp pkg/usr/local/bin/qemu-system-arm.exe "$ART/"
+          cp -r pkg/mingw64/share/qemu "$ART/share/" 2>/dev/null || \
+            cp -r pkg/usr/local/share/qemu "$ART/share/"
+          # Copy the MinGW runtime DLLs the executable depends on.
+          cd "$ART"
+          for dll in $(ntldd -R qemu-system-arm.exe 2>/dev/null | \
+                       grep -oE '/mingw64/bin/[^ ]+\.dll' | sort -u); do
+            cp "$dll" . || true
+          done
+          # ntldd may be unavailable; fall back to the common set.
+          if ! ls *.dll >/dev/null 2>&1; then
+            for dll in libglib-2.0-0.dll libgobject-2.0-0.dll \
+                       libgio-2.0-0.dll libpixman-1-0.dll libpng16-16.dll \
+                       libgtk-3-0.dll libgdk-3-0.dll libatk-1.0-0.dll \
+                       libcairo-2.dll libpango-1.0-0.dll \
+                       libgdk_pixbuf-2.0-0.dll libintl-8.dll \
+                       libiconv-2.dll libffi-8.dll libpcre2-8-0.dll \
+                       zlib1.dll libnettle-8.dll libhogweed-6.dll \
+                       libgmp-10.dll SDL2.dll; do
+              cp "/mingw64/bin/$dll" . 2>/dev/null || true
+            done
+          fi
+          cat > README.txt <<'EOF'
+          SHARP Brain QEMU - qemu-system-arm (Windows x86_64 build)
+
+          Machines: pw-sh6 (alias: sharp-brain), pw-aj2, pw-aj1
+
+          Run qemu-system-arm.exe in place; it locates the bundled
+          data files in share/qemu relative to the executable and
+          loads the DLLs placed next to it.
+
+          Example (PW-SH6/PW-AJ2 eMMC image, read-only boot):
+            qemu-system-arm.exe -M pw-sh6 ^
+              -drive if=sd,index=0,file=emmc.img,format=raw,snapshot=on
+
+          A GTK window opens.  The mouse works as the touch pen.
+          EOF
+          ls -la
+
+      - name: Sanity-check the packaged binary
+        shell: cmd
+        run: |
+          cd /d "%GITHUB_WORKSPACE%\artifact\qemu-system-arm-brain-windows-x86_64"
+          qemu-system-arm.exe --version
+          qemu-system-arm.exe -M help | findstr /C:"pw-sh6" /C:"pw-aj2" /C:"pw-aj1"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-system-arm-brain-windows-x86_64
+          path: artifact/qemu-system-arm-brain-windows-x86_64
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-windows
+          path: |
+            build/meson-logs
+            build/config-host.mak
+            ninja-build.log
+          if-no-files-found: ignore
