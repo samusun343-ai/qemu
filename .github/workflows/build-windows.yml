@@ -187,13 +187,22 @@ jobs:
           test -f "$ART/qemu-system-arm.exe"
           test -d "$ART/share"
           ls "$ART"/*.dll | wc -l
-          # ext-ms-*/api-ms-* are API-set pseudo-DLLs that ntldd
-          # always reports as "not found"; they are not files.
-          if ntldd -R "$ART/qemu-system-arm.exe" | grep -i "not found" | \
-             grep -vE "ext-ms-|api-ms-"; then
-            echo "missing DLL dependencies" >&2
-            exit 1
-          fi
+          # ntldd reports various system-side names as "not found"
+          # that are not files we ship (ext-ms-*/api-ms-* API-set
+          # forwarders, wpaxholder.dll, HvsiFileTrust.dll, ...).
+          # Fail only when the unresolved DLL actually exists in
+          # the MinGW sysroot, i.e. it is a runtime dependency the
+          # bundle was supposed to include.
+          MISSING=0
+          for name in $(ntldd -R "$ART/qemu-system-arm.exe" | \
+                        grep -i "not found" | awk '{print $1}'); do
+            case "$name" in ext-ms-*|api-ms-*) continue;; esac
+            if [ -f "/mingw64/bin/$name" ]; then
+              echo "unbundled MinGW dependency: $name" >&2
+              MISSING=1
+            fi
+          done
+          exit $MISSING
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
