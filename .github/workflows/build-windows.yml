@@ -8,7 +8,7 @@
 #
 #   qemu-system-arm.exe   MinGW executable
 #   *.dll                 runtime libraries it loads
-#   share/qemu/           data files (keymaps, firmware blobs)
+#   share/                data files (keymaps, firmware blobs)
 #
 # so the executable finds its data files relative to its own
 # location, exactly like the Linux packages.
@@ -127,9 +127,12 @@ jobs:
           EXE=$(find pkg -name qemu-system-arm.exe | head -1)
           test -n "$EXE"
           cp "$EXE" "$ART/"
-          SHR=$(find pkg -type d -name qemu -path '*share*' | head -1)
+          # The Windows install layout puts the data files directly
+          # under share/ next to the exe (no share/qemu level); the
+          # binary's relocated data dir expects exactly that.
+          SHR=$(find pkg -type d -name share | head -1)
           test -n "$SHR"
-          cp -r "$SHR" "$ART/share/"
+          cp -r "$SHR" "$ART/"
           # Copy the MinGW runtime DLLs the executable depends on.
           cd "$ART"
           for dll in $(ntldd -R qemu-system-arm.exe 2>/dev/null | \
@@ -155,7 +158,7 @@ jobs:
           Machines: pw-sh6 (alias: sharp-brain), pw-aj2, pw-aj1
 
           Run qemu-system-arm.exe in place; it locates the bundled
-          data files in share/qemu relative to the executable and
+          data files in the share directory next to the executable and
           loads the DLLs placed next to it.
 
           Example (PW-SH6/PW-AJ2 eMMC image, read-only boot):
