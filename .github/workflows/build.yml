@@ -47,13 +47,9 @@ name: Build
 
 on:
   workflow_dispatch:
-  # release.yml calls this workflow with only=linux to build the
-  # packages it publishes.
+  # release.yml calls this workflow to build the packages it
+  # publishes (it picks the Linux artifacts out of the run).
   workflow_call:
-    inputs:
-      only:
-        type: string
-        default: ''
   push:
     branches: [brain]
 
@@ -63,8 +59,6 @@ permissions:
 jobs:
   build:
     name: ${{ matrix.name }}
-    # With only=linux (from release.yml) just the Linux entries run.
-    if: ${{ !inputs.only || startsWith(matrix.name, inputs.only) }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

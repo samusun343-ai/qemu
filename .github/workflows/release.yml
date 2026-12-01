@@ -2,7 +2,7 @@
 # (v*) is pushed.
 #
 # The build steps are NOT duplicated here: this workflow calls
-# build.yml (its Linux jobs only) as a reusable workflow, then
+# build.yml as a reusable workflow, then
 # collects the two artifacts that workflow uploads into this same
 # run and attaches them to a GitHub Release for the tag, together
 # with a SHA256SUMS file.
@@ -37,8 +37,6 @@ jobs:
   build:
     name: Build
     uses: ./.github/workflows/build.yml
-    with:
-      only: linux
     permissions:
       contents: read
 
