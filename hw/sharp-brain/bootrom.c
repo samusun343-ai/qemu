@@ -927,6 +927,42 @@ static void bootrom_publish_region_adjusts(void)
 }
 
 /* ------------------------------------------------------------------ */
+/* boot-source byte the ROM leaves in IRAM                            */
+
+/*
+ * The real i.MX28 ROM records how it booted in a byte in its IRAM
+ * workspace (PA 0x00019bf0) before it calls the first boot-stream
+ * stage: the low nibble is 9 when it booted from SD/MMC (SSP0) and
+ * 2 when it booted from SPI flash.  Both later stages read it
+ * through the uncached IRAM alias at VA 0xa8019bf0:
+ *
+ *   - the XLDR copies the nibble into its boot-media globals;
+ *   - EBOOT's OEMPlatformInit prints "INFO: Booted from SD/MMC"
+ *     for 9 and only then enables its SDHC boot-configuration
+ *     path (LoadBootCFG / StoreBootCFG read and write the
+ *     configuration block on the card).
+ *
+ * With the byte left at 0, EBOOT concludes it did not boot from
+ * the card, refuses to load or store the boot configuration, and
+ * falls back to factory defaults on every boot - which is what
+ * made the guest replay its first-run initialisation (the data
+ * reset / setup wizard) on every power-up.  This virtual ROM only
+ * ever boots from the SD slot, so publish the SD/MMC value before
+ * the stream runs.
+ */
+#define BRAIN_ROM_BOOT_SOURCE_ADDR  0x00019bf0
+#define BRAIN_ROM_BOOT_SOURCE_SDMMC 9
+
+static void bootrom_publish_boot_source(void)
+{
+    uint8_t source = BRAIN_ROM_BOOT_SOURCE_SDMMC;
+
+    address_space_write(&address_space_memory,
+                        BRAIN_ROM_BOOT_SOURCE_ADDR,
+                        MEMTXATTRS_UNSPECIFIED, &source, 1);
+}
+
+/* ------------------------------------------------------------------ */
 /* mailbox and reset                                                  */
 
 static void bootrom_mailbox_write(void *opaque, hwaddr addr, uint64_t value,
@@ -972,6 +1008,7 @@ static void brain_bootrom_reset(void *opaque)
          * stage ran.
          */
         bootrom_publish_region_adjusts();
+        bootrom_publish_boot_source();
         if (!bootrom_run()) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "bootrom: boot stream complete after stage "
@@ -991,6 +1028,7 @@ static void brain_bootrom_reset(void *opaque)
     bootrom.active = true;
     bootrom.cmd_pos = 0;
     bootrom_publish_region_adjusts();
+    bootrom_publish_boot_source();
     if (!bootrom_run()) {
         bootrom_park_cpu();
     }
