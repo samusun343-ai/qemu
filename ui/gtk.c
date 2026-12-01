@@ -1183,6 +1183,89 @@ static gboolean gd_scroll_event(GtkWidget *widget, GdkEventScroll *scroll,
 }
 
 
+/*
+ * Translate a touch sequence into ordinary pointer input, using the
+ * same widget-to-surface coordinate transform as gd_motion_event().
+ *
+ * This is for consoles whose guest input device is a plain absolute
+ * pointer behind the BTN/ABS interface (e.g. a resistive touchscreen
+ * panel): such a device has no multi-touch handler, so the MTT events
+ * produced by the generic path below are silently dropped by the
+ * input layer and a finger tap never reaches the guest.  A real
+ * mouse works because it arrives as motion/button events; make a
+ * tap indistinguishable from one: move to the touched point, press
+ * on touch begin, release on touch end.
+ */
+static void gd_touch_to_pointer(VirtualConsole *vc, GtkWidget *widget,
+                                GdkEventTouch *touch)
+{
+    int fbx, fby;
+    int wx_offset, wy_offset;
+    int ww_surface, wh_surface;
+    int ww_widget, wh_widget;
+    bool press, release;
+
+    if (!vc->gfx.ds) {
+        return;
+    }
+
+    switch (touch->type) {
+    case GDK_TOUCH_BEGIN:
+        press = true;
+        release = false;
+        break;
+    case GDK_TOUCH_UPDATE:
+        press = release = false;
+        break;
+    case GDK_TOUCH_END:
+    case GDK_TOUCH_CANCEL:
+        press = false;
+        release = true;
+        break;
+    default:
+        return;
+    }
+
+    ww_surface = surface_width(vc->gfx.ds) * vc->gfx.scale_x;
+    wh_surface = surface_height(vc->gfx.ds) * vc->gfx.scale_y;
+    ww_widget = gtk_widget_get_allocated_width(widget);
+    wh_widget = gtk_widget_get_allocated_height(widget);
+
+    /* the surface is centered in the widget, as in gd_motion_event() */
+    wx_offset = wy_offset = 0;
+    if (ww_widget > ww_surface) {
+        wx_offset = (ww_widget - ww_surface) / 2;
+    }
+    if (wh_widget > wh_surface) {
+        wy_offset = (wh_widget - wh_surface) / 2;
+    }
+
+    fbx = (touch->x - wx_offset) / vc->gfx.scale_x;
+    fby = (touch->y - wy_offset) / vc->gfx.scale_y;
+
+    if (fbx < 0 || fby < 0 ||
+        fbx >= surface_width(vc->gfx.ds) ||
+        fby >= surface_height(vc->gfx.ds)) {
+        /* outside the surface: only a release still matters */
+        if (release) {
+            qemu_input_queue_btn(vc->gfx.dcl.con, INPUT_BUTTON_LEFT, false);
+            qemu_input_event_sync();
+        }
+        return;
+    }
+
+    qemu_input_queue_abs(vc->gfx.dcl.con, INPUT_AXIS_X, fbx,
+                         0, surface_width(vc->gfx.ds));
+    qemu_input_queue_abs(vc->gfx.dcl.con, INPUT_AXIS_Y, fby,
+                         0, surface_height(vc->gfx.ds));
+    qemu_input_event_sync();
+
+    if (press || release) {
+        qemu_input_queue_btn(vc->gfx.dcl.con, INPUT_BUTTON_LEFT, press);
+        qemu_input_event_sync();
+    }
+}
+
 static gboolean gd_touch_event(GtkWidget *widget, GdkEventTouch *touch,
                                void *opaque)
 {
@@ -1190,6 +1273,20 @@ static gboolean gd_touch_event(GtkWidget *widget, GdkEventTouch *touch,
     Error *err = NULL;
     uint64_t num_slot = GPOINTER_TO_UINT(touch->sequence);
     int type = -1;
+
+    /*
+     * Consoles without a multi-touch capable guest device cannot
+     * consume the MTT events generated below (the input layer drops
+     * them), yet returning TRUE here still consumes the touch, so a
+     * tap on a touchscreen host is lost entirely.  If the guest
+     * device is an absolute pointer, translate the touch into
+     * pointer input instead so a tap acts exactly like a click.
+     */
+    if (!qemu_input_has_mtt(vc->gfx.dcl.con) &&
+        qemu_input_is_absolute(vc->gfx.dcl.con)) {
+        gd_touch_to_pointer(vc, widget, touch);
+        return TRUE;
+    }
 
     switch (touch->type) {
     case GDK_TOUCH_BEGIN:
