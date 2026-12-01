@@ -85,7 +85,10 @@ struct BrainEdna2MbState {
  * values the boot chain leaves in the block survive into the
  * kernel, while this device's reset would otherwise zero them.
  * The read/write paths below additionally restore them once after
- * a boot stage clears the area during its own initialisation.
+ * a boot stage clears the area during its own initialisation:
+ * a zero write over the area marks them pending, and the next
+ * word-sized read restores them (see edna2_mb_read() for why the
+ * restore is scoped to word reads).
  */
 static int32_t edna2_mb_adjust[BRAIN_FAL_REGIONS][2];
 static bool edna2_mb_adjust_valid[BRAIN_FAL_REGIONS];
@@ -157,8 +160,21 @@ static uint64_t edna2_mb_read(void *opaque, hwaddr addr, unsigned size)
     uint64_t v = 0;
 
     if (edna2_mb_touches_adjust(addr, size) &&
-        edna2_mb_adjust_pending) {
-        /* the boot stage cleared the area; restore the pairs once */
+        edna2_mb_adjust_pending && size >= 4) {
+        /*
+         * Restore the pairs for a word-sized consumer.  The pairs
+         * are 32-bit quantities and their only word-sized reader
+         * is the storage FAL refining its region table.  The boot
+         * stages, in contrast, validate the settings blocks that
+         * share this window byte by byte (EBOOT checksums the
+         * factory block at +0x800, which spans the pair area at
+         * +0x940): those byte reads must see the block exactly as
+         * it was loaded from the card, so they neither trigger
+         * the restore nor see its effect.  Restoring for any read,
+         * as this path originally did, rewrote the block in the
+         * middle of EBOOT's checksum sweep and made the factory
+         * settings fail validation on every boot.
+         */
         edna2_mb_apply_adjusts(s);
         edna2_mb_adjust_pending = false;
     }
