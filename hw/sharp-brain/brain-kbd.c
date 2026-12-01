@@ -46,8 +46,8 @@
  *     keys on this device, and 記号 is not a ToUnicode modifier
  *     (see above).  Host keys whose glyph would need a symbols
  *     chord other than the digits are therefore deliberately left
- *     unassigned -- pressing them does nothing, exactly like the
- *     F-keys.  The one punctuation glyph the device does type is
+ *     unassigned -- pressing them does nothing, exactly like Tab.
+ *     The one punctuation glyph the device does type is
  *     '_', the shifted form of its only punctuation key, Minus
  *     (the guest layout maps VK_OEM_MINUS to '-'/'_'), and it is
  *     reached the way the device reaches it: Shift+Minus.
@@ -60,17 +60,27 @@
  *     (Henkan, Muhenkan, Zenkakuhankaku, KatakanaHiragana) and the
  *     JIS Ro key (Shift+Minus, '_') keep their explicit assignments
  *     in both layouts.
- *   - Brain-specific dictionary keys that have no PC equivalent
- *     (History, My辞書, 一覧, 国語, 音声, 英和, 記号,
- *     marker, search) are reached through Ctrl+letter combinations.
- *     戻る also has a combo (Ctrl+B) for keyboards without Esc.
- *     Primary assignments only use keys every PC keyboard has
- *     (letters, Ctrl, Shift, Esc, Enter, Space, Backspace, arrows):
- *     keys that compact keyboards lack or hide behind Fn (Home,
- *     Insert, PageUp/PageDown, the numpad, JIS-only keys) are kept
- *     as aliases only -- Home is an alias for Ctrl+O, PageUp and
- *     PageDown are aliases for Ctrl+P (previous page) and Ctrl+N
- *     (next page), Insert for Ctrl+H, Delete for Backspace.
+ *   - Brain-specific keys that have no PC equivalent (戻る,
+ *     History, Home, My辞書, 国語, 英和, 一覧, marker,
+ *     search, 音声, 記号) each have two routes, designed to be
+ *     memorable rather than historical:
+ *       * the F-key row, one key per function, in a fixed order
+ *         (F1 戻る, F2 History, F3 Home, F4 My辞書, F5 国語,
+ *         F6 英和, F7 一覧, F8 marker, F9 search, F10 音声,
+ *         F12 記号 -- the guest's own keybd driver reports the
+ *         記号 key as F12; F11 is left unassigned), and
+ *       * a Ctrl combination whose letter is the function's
+ *         initial (Ctrl+B back, Ctrl+H history, Ctrl+D dictionary,
+ *         Ctrl+L list, Ctrl+M marker, Ctrl+F find/search,
+ *         Ctrl+K kokugo, Ctrl+E english/英和, Ctrl+V voice,
+ *         Ctrl+S symbol/記号), plus Ctrl+Home for Home and
+ *         Ctrl+Up/Ctrl+Down for PageUp/PageDown (a page is a
+ *         bigger arrow step).
+ *     The Ctrl routes only use keys every PC keyboard has, so
+ *     every function stays reachable on keyboards that lack the
+ *     F row, Home or PageUp/PageDown (compact and Fn-layered
+ *     layouts); the F row and the same-name keys (Home, PageUp,
+ *     PageDown) are the single-key routes where they exist.
  *   - The mapping a key-down applies is latched per host key, so a
  *     key-up always releases the same contacts even if Ctrl was
  *     released first; contacts are refcounted because several host
@@ -229,7 +239,29 @@ static const BrainKeyDef pwsh6_direct[KEY_CNT] = {
     [KEY_HOME]                 = { 3, 6, D },   /* Home */
     [KEY_PAGEUP]               = { 1, 4, D },   /* Page Up */
     [KEY_PAGEDOWN]             = { 3, 4, D },   /* Page Down */
-    [KEY_INSERT]               = { 1, 2, D },   /* History (alias) */
+
+    /*
+     * The Brain-specific keys on the F row: one key per function,
+     * in a fixed order (navigation, dictionaries, lists, then
+     * 音声 and 記号).  F12 is the 記号 key -- the guest's own
+     * keybd driver reports that key as F12.  F11 has no Brain
+     * counterpart and stays unassigned.  The GTK frontend does
+     * not steal any of these (it disables the default F10 menu
+     * accelerator itself, ui/gtk.c), and every function here is
+     * also on a Ctrl combination (pwsh6_combo) for keyboards
+     * without an F row.
+     */
+    [KEY_F1]                   = { 0, 3, D },   /* 戻る */
+    [KEY_F2]                   = { 1, 2, D },   /* 履歴 */
+    [KEY_F3]                   = { 3, 6, D },   /* ホーム */
+    [KEY_F4]                   = { 3, 2, D },   /* マイ辞書 */
+    [KEY_F5]                   = { 5, 6, D },   /* 国語 */
+    [KEY_F6]                   = { 6, 6, D },   /* 英和 */
+    [KEY_F7]                   = { 5, 2, D },   /* 一覧 */
+    [KEY_F8]                   = { 5, 2, S },   /* マーカー (一覧+記号) */
+    [KEY_F9]                   = { 3, 6, S },   /* 検索 (ホーム+記号) */
+    [KEY_F10]                  = { 6, 4, D },   /* 音声 */
+    [KEY_F12]                  = { SYM_ROW, SYM_COL, D }, /* 記号 */
 
     /*
      * Digits: the blue "symbols" legends.  記号 + base key, exactly
@@ -242,8 +274,7 @@ static const BrainKeyDef pwsh6_direct[KEY_CNT] = {
      * Every other punctuation key of a PC keyboard is deliberately
      * absent here: the Brain has no such keys or legends, and no
      * contact chord produces those glyphs in the guest (see the
-     * file header).  Unassigned host keys do nothing, like the
-     * F-keys.
+     * file header).  Unassigned host keys do nothing, like Tab.
      */
     [KEY_1]                    = { 3, 5, S | N }, /* 記号+Q = 1 */
     [KEY_2]                    = { 5, 5, S | N }, /* 記号+W = 2 */
@@ -297,33 +328,28 @@ static const BrainKeyDef pwsh6_direct[KEY_CNT] = {
  */
 
 /*
- * Ctrl+letter combinations for the Brain-specific dictionary keys.
- * (Ctrl itself makes no contact; it only selects this table.)
+ * Ctrl combinations for the Brain-specific keys: the letter is
+ * the function's initial, so the table can be recalled instead
+ * of memorized entry by entry.  Ctrl+Home is the PC-standard
+ * "go to the start" gesture, and Ctrl+Up/Ctrl+Down are the page
+ * forms of the arrow keys.  (Ctrl itself makes no contact; it
+ * only selects this table.  A Ctrl+letter with no entry here
+ * falls through to the plain key, e.g. Ctrl+A types "a".)
  */
 static const BrainKeyDef pwsh6_combo[KEY_CNT] = {
-    [KEY_B]                    = { 0, 3, D },   /* Ctrl+B  -> 戻る (back) */
-    [KEY_H]                    = { 1, 2, D },   /* Ctrl+H  -> 履歴 History */
-    [KEY_D]                    = { 3, 2, D },   /* Ctrl+D  -> マイ辞書 */
-    [KEY_L]                    = { 5, 2, D },   /* Ctrl+L  -> 一覧 (list) */
-    [KEY_K]                    = { 5, 6, D },   /* Ctrl+K  -> 国語 */
-    [KEY_J]                    = { 6, 6, D },   /* Ctrl+J  -> 英和 */
-    [KEY_V]                    = { 6, 4, D },   /* Ctrl+V  -> 音声 (voice) */
-    [KEY_S]                    = { SYM_ROW, SYM_COL, D }, /* Ctrl+S -> 記号 */
-    [KEY_M]                    = { 5, 2, S },   /* Ctrl+M  -> マーカー */
-    [KEY_F]                    = { 3, 6, S },   /* Ctrl+F  -> 検索 */
-    [KEY_O]                    = { 3, 6, D },   /* Ctrl+O  -> ホーム
-                                                 * (hOme; the Home key
-                                                 * itself is only an
-                                                 * alias -- compact
-                                                 * keyboards lack it) */
-    [KEY_P]                    = { 1, 4, D },   /* Ctrl+P  -> ページ送り
-                                                 * 前 (Previous page;
-                                                 * PageUp key is the
-                                                 * alias) */
-    [KEY_N]                    = { 3, 4, D },   /* Ctrl+N  -> ページ送り
-                                                 * 次 (Next page;
-                                                 * PageDown key is
-                                                 * the alias) */
+    [KEY_B]                    = { 0, 3, D },   /* Ctrl+B  -> 戻る (Back) */
+    [KEY_H]                    = { 1, 2, D },   /* Ctrl+H  -> 履歴 (History) */
+    [KEY_D]                    = { 3, 2, D },   /* Ctrl+D  -> マイ辞書 (Dictionary) */
+    [KEY_L]                    = { 5, 2, D },   /* Ctrl+L  -> 一覧 (List) */
+    [KEY_M]                    = { 5, 2, S },   /* Ctrl+M  -> マーカー (Marker) */
+    [KEY_F]                    = { 3, 6, S },   /* Ctrl+F  -> 検索 (Find) */
+    [KEY_K]                    = { 5, 6, D },   /* Ctrl+K  -> 国語 (Kokugo) */
+    [KEY_E]                    = { 6, 6, D },   /* Ctrl+E  -> 英和 (English) */
+    [KEY_V]                    = { 6, 4, D },   /* Ctrl+V  -> 音声 (Voice) */
+    [KEY_S]                    = { SYM_ROW, SYM_COL, D }, /* Ctrl+S -> 記号 (Symbol) */
+    [KEY_HOME]                 = { 3, 6, D },   /* Ctrl+Home -> ホーム */
+    [KEY_UP]                   = { 1, 4, D },   /* Ctrl+Up -> PageUp */
+    [KEY_DOWN]                 = { 3, 4, D },   /* Ctrl+Down -> PageDown */
 };
 
 static const BrainKbdLayout pwsh6_layout = {
