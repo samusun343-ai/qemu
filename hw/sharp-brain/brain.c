@@ -82,6 +82,18 @@ static void brain_init(MachineState *machine)
      */
     mxs_pinctrl_set_input(s->soc.pinctrl, 0, 1u << 5, 1u << 5);
 
+    /*
+     * GPIO0_16 - the wakeup-key line EBOOT samples in CheckWakeupKey()
+     * (fn 0x800831e8 plants key code 0x1c when DIN0 bit 16 reads high).
+     * EBOOT enables the pad's internal pull-up, so with nothing driving
+     * the line the generic pull-up model reads a phantom held key:
+     * EBOOT composes boot flags 0x6 into the EDNA2 window (+0x1c),
+     * EdAppCtrl picks boot mode '0', and wceprj forces its initial
+     * setup page on every boot.  On the board the line idles low
+     * (no key held at power-on), so drive it low externally.
+     */
+    mxs_pinctrl_set_input(s->soc.pinctrl, 0, 1u << 16, 0);
+
     /* DRAM at 0x40000000 */
     memory_region_add_subregion(get_system_memory(), IMX28_DRAM_BASE,
                                 machine->ram);
