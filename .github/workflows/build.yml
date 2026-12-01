@@ -1,0 +1,703 @@
+# Build qemu-system-arm (with the SHARP Brain machines) for Linux,
+# macOS and Windows.  One matrix job; each entry runs the steps for
+# its OS only.  Artifact names are short on purpose:
+#
+#   qemu-system-arm          Linux AppImage (single file, GTK GUI)
+#   qemu-system-arm-linux    Linux static build (headless)
+#   qemu-system-arm-macos    macOS build (binary + bundled dylibs)
+#   qemu-system-arm-windows  Windows build (exe + DLLs)
+#
+# Linux static: the binary is linked statically so it runs on any
+# Linux distribution without runtime libraries.  Ubuntu ships no
+# static libmount, yet the system gio-2.0 lists -lmount among its
+# private static dependencies because of its GUnixMounts code.
+# QEMU never uses that functionality, so the build links a tiny
+# compatibility shim (libmount-shim.c, next to this file) whose
+# functions all report "no mount information".  Optional libraries
+# without static archives (libudev, ALSA) are disabled instead:
+# --disable-libudev and --disable-alsa, with --audio-drv-list=oss
+# (the wav audio backend used for captures is always built).
+# xkbcommon is disabled as well: it also lacks a static archive,
+# and whether its development files are present otherwise decides
+# if the qemu-keymap utility is built, which would make the build
+# depend on the runner image's package set.
+#
+# Linux AppImage: the same source built dynamically with the GTK
+# display and packaged as a single file (linuxdeploy + the GTK
+# plugin bundle the runtime libraries); the primary distribution
+# for desktop use.  The file is named just "qemu-system-arm" (no
+# .AppImage suffix); it is still an AppImage and runs the same way.
+#
+# macOS: built with Homebrew on an Apple Silicon runner; the
+# packaging step rewrites the load paths of the bundled dylibs with
+# dylibbundler so the package runs without a Homebrew install.
+# (macos-15: macos-14 runners are not available to this account.)
+#
+# Windows: built with MSYS2/MinGW-w64; the packaging step copies
+# the DLLs the executable needs next to it.  MSYS2 has no dtc
+# package, hence --enable-fdt=internal there and on macOS, and its
+# python has no pip, so meson/ninja come from pacman packages.
+#
+# In every package the executable finds its data files in
+# share/qemu relative to its own location (on Windows: share/
+# directly), which also holds inside the AppImage's mounted AppDir,
+# so no -L flag is needed anywhere.
+
+name: Build
+
+on:
+  workflow_dispatch:
+  # release.yml calls this workflow with only=linux to build the
+  # packages it publishes.
+  workflow_call:
+    inputs:
+      only:
+        type: string
+        default: ''
+  push:
+    branches: [brain]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    # With only=linux (from release.yml) just the Linux entries run.
+    if: ${{ !inputs.only || startsWith(matrix.name, inputs.only) }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux
+            os: ubuntu-24.04
+            artifact: qemu-system-arm-linux
+            builddir: build
+            log: ninja-build.log
+          - name: linux-appimage
+            os: ubuntu-24.04
+            artifact: qemu-system-arm
+            builddir: build-gtk
+            log: ninja-build-gtk.log
+          - name: macos
+            os: macos-15
+            artifact: qemu-system-arm-macos
+            builddir: build
+            log: ninja-build.log
+          - name: windows
+            os: windows-2022
+            artifact: qemu-system-arm-windows
+            builddir: build
+            log: ninja-build.log
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ---- dependencies ----
+
+      - name: Install deps (Linux static)
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config python3 python3-pip \
+            libglib2.0-dev libpixman-1-dev libfdt-dev \
+            nettle-dev libgmp-dev zlib1g-dev \
+            libpcre2-dev libffi-dev libmount-dev libblkid-dev \
+            libselinux1-dev
+
+      - name: Install deps (Linux AppImage)
+        if: matrix.name == 'linux-appimage'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config python3 python3-pip curl file \
+            libglib2.0-dev libpixman-1-dev libfdt-dev \
+            nettle-dev libgmp-dev zlib1g-dev \
+            libgtk-3-dev libxkbcommon-dev \
+            libasound2-dev libpulse-dev
+
+      - name: Install meson and ninja
+        if: startsWith(matrix.name, 'linux')
+        # Versions match the toolchain used for local development
+        # builds (Ubuntu 24.04's meson is too old for QEMU, which
+        # needs >= 1.5.0).
+        run: |
+          python3 -m pip install --user --break-system-packages \
+            'meson==1.12.1' 'ninja==1.13.2'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Build the libmount shim
+        if: matrix.name == 'linux'
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/stublib"
+          cc -O2 -c .github/workflows/libmount-shim.c \
+            -o /tmp/libmount-shim.o
+          ar rcs "$GITHUB_WORKSPACE/stublib/libmount.a" /tmp/libmount-shim.o
+          echo "LIBRARY_PATH=$GITHUB_WORKSPACE/stublib" >> "$GITHUB_ENV"
+
+      - name: Download linuxdeploy
+        if: matrix.name == 'linux-appimage'
+        # linuxdeploy ships only as an AppImage; extract it so that
+        # no FUSE is needed on the runner.  The GTK plugin has no
+        # releases and is distributed as a shell script from its
+        # repository.
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/tools"
+          cd "$GITHUB_WORKSPACE/tools"
+          curl -fsSL -o linuxdeploy.AppImage \
+            https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage
+          chmod +x linuxdeploy.AppImage
+          ./linuxdeploy.AppImage --appimage-extract > /dev/null
+          mv squashfs-root linuxdeploy
+          curl -fsSL -o linuxdeploy-plugin-gtk \
+            https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/master/linuxdeploy-plugin-gtk.sh
+          chmod +x linuxdeploy-plugin-gtk
+          ./linuxdeploy/AppRun --version
+
+      - name: Install deps (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          brew update
+          brew install pkg-config glib pixman dtc nettle zlib \
+            gtk+3 sdl2 meson ninja dylibbundler
+
+      - name: Set up MSYS2
+        if: matrix.name == 'windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-python
+            mingw-w64-x86_64-glib2
+            mingw-w64-x86_64-pixman
+            mingw-w64-x86_64-nettle
+            mingw-w64-x86_64-zlib
+            mingw-w64-x86_64-libpng
+            mingw-w64-x86_64-gtk3
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-ntldd
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            git
+            diffutils
+
+      # meson and ninja on Windows come from the MSYS2 packages
+      # installed above (the MSYS2 python has no pip module).
+
+      # ---- configure ----
+
+      - name: Configure (Linux static)
+        if: matrix.name == 'linux'
+        run: |
+          mkdir build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --static \
+            --disable-werror \
+            --disable-docs \
+            --disable-tools \
+            --disable-guest-agent \
+            --enable-fdt=system \
+            --enable-nettle \
+            --disable-gcrypt \
+            --disable-gnutls \
+            --disable-slirp \
+            --disable-capstone \
+            --disable-sdl \
+            --disable-gtk \
+            --disable-curses \
+            --disable-vte \
+            --disable-spice \
+            --disable-opengl \
+            --disable-virglrenderer \
+            --disable-xen \
+            --disable-tpm \
+            --disable-smartcard \
+            --disable-curl \
+            --disable-libssh \
+            --disable-libnfs \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-libudev \
+            --disable-alsa \
+            --disable-xkbcommon \
+            --disable-brlapi \
+            --disable-virtfs \
+            --disable-seccomp \
+            --disable-linux-aio \
+            --disable-linux-io-uring \
+            --disable-zstd \
+            --disable-lzo \
+            --disable-snappy \
+            --audio-drv-list=oss
+
+      - name: Configure (Linux AppImage)
+        if: matrix.name == 'linux-appimage'
+        run: |
+          mkdir build-gtk
+          cd build-gtk
+          ../configure \
+            --prefix=/usr \
+            --target-list=arm-softmmu \
+            --disable-werror \
+            --disable-docs \
+            --disable-tools \
+            --disable-guest-agent \
+            --enable-fdt=system \
+            --enable-nettle \
+            --disable-gcrypt \
+            --disable-gnutls \
+            --disable-slirp \
+            --disable-capstone \
+            --enable-gtk \
+            --disable-sdl \
+            --disable-curses \
+            --disable-vte \
+            --disable-spice \
+            --disable-opengl \
+            --disable-virglrenderer \
+            --disable-xen \
+            --disable-tpm \
+            --disable-smartcard \
+            --disable-curl \
+            --disable-libssh \
+            --disable-libnfs \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-brlapi \
+            --disable-virtfs \
+            --disable-seccomp \
+            --disable-linux-aio \
+            --disable-linux-io-uring \
+            --disable-zstd \
+            --disable-lzo \
+            --disable-snappy
+
+      - name: Configure (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          mkdir build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --prefix=/usr/local \
+            --disable-werror \
+            --disable-docs \
+            --disable-tools \
+            --disable-guest-agent \
+            --enable-fdt=internal \
+            --enable-nettle \
+            --disable-gcrypt \
+            --disable-gnutls \
+            --disable-slirp \
+            --disable-capstone \
+            --enable-gtk \
+            --enable-sdl \
+            --disable-vte \
+            --disable-spice \
+            --disable-opengl \
+            --disable-virglrenderer \
+            --disable-xen \
+            --disable-tpm \
+            --disable-smartcard \
+            --disable-curl \
+            --disable-libssh \
+            --disable-libnfs \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-brlapi \
+            --disable-seccomp \
+            --disable-zstd \
+            --disable-lzo \
+            --disable-snappy
+
+      - name: Configure (Windows)
+        if: matrix.name == 'windows'
+        shell: msys2 {0}
+        run: |
+          mkdir build
+          cd build
+          ../configure \
+            --target-list=arm-softmmu \
+            --prefix=/usr/local \
+            --disable-werror \
+            --disable-docs \
+            --disable-tools \
+            --disable-guest-agent \
+            --enable-fdt=internal \
+            --enable-nettle \
+            --disable-gcrypt \
+            --disable-gnutls \
+            --disable-slirp \
+            --disable-capstone \
+            --enable-gtk \
+            --enable-sdl \
+            --disable-vte \
+            --disable-spice \
+            --disable-opengl \
+            --disable-virglrenderer \
+            --disable-xen \
+            --disable-tpm \
+            --disable-smartcard \
+            --disable-curl \
+            --disable-libssh \
+            --disable-libnfs \
+            --disable-libusb \
+            --disable-usb-redir \
+            --disable-brlapi \
+            --disable-seccomp \
+            --disable-zstd \
+            --disable-lzo \
+            --disable-snappy
+
+      # ---- build ----
+
+      - name: Build (Linux static)
+        if: matrix.name == 'linux'
+        run: |
+          cd build
+          set -o pipefail
+          ninja qemu-system-arm 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build.log"
+
+      - name: Build (Linux AppImage)
+        if: matrix.name == 'linux-appimage'
+        run: |
+          cd build-gtk
+          set -o pipefail
+          ninja qemu-system-arm 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build-gtk.log"
+
+      - name: Build (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          cd build
+          set -o pipefail
+          ninja qemu-system-arm 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build.log"
+
+      - name: Build (Windows)
+        if: matrix.name == 'windows'
+        shell: msys2 {0}
+        run: |
+          cd build
+          ninja qemu-system-arm.exe 2>&1 | tee "$GITHUB_WORKSPACE/ninja-build.log"
+
+      # ---- package ----
+
+      - name: Package (Linux static)
+        if: matrix.name == 'linux'
+        run: |
+          cd build
+          DESTDIR="$PWD/pkg" ninja install
+          ART="$GITHUB_WORKSPACE/out"
+          mkdir -p "$ART/bin" "$ART/share"
+          cp pkg/usr/local/bin/qemu-system-arm "$ART/bin/"
+          cp -r pkg/usr/local/share/qemu "$ART/share/"
+          strip "$ART/bin/qemu-system-arm"
+          cat > "$ART/README.txt" <<'EOF'
+          SHARP Brain QEMU - qemu-system-arm (static Linux x86_64 build)
+
+          Machines: pw-sh6 (alias: sharp-brain), pw-aj2, pw-aj1
+
+          The executable is statically linked and needs no runtime
+          libraries.  Run it in place; it locates the bundled data
+          files in ../share/qemu relative to the executable.
+
+          Example (PW-SH6/PW-AJ2 eMMC image, read-only boot):
+            ./bin/qemu-system-arm -M pw-sh6 \
+              -drive if=sd,index=0,file=emmc.img,format=raw,snapshot=on
+
+          A microSD card image can be attached as a second drive:
+              -drive if=sd,index=1,file=sd.img,format=raw
+
+          Note: this static build is headless (display backends: none
+          and dbus only).  For desktop use with a GTK window, use the
+          AppImage build instead (artifact qemu-system-arm from the
+          same workflow run).
+          EOF
+          ls -laR "$ART" | head -50
+
+      - name: Install into AppDir
+        if: matrix.name == 'linux-appimage'
+        run: |
+          cd build-gtk
+          DESTDIR="$GITHUB_WORKSPACE/AppDir" ninja install
+          ls -la "$GITHUB_WORKSPACE/AppDir/usr/bin"
+          ls "$GITHUB_WORKSPACE/AppDir/usr/share/qemu" | head
+
+      - name: Package AppImage
+        if: matrix.name == 'linux-appimage'
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          chmod -R a+rX AppDir
+          export PATH="$GITHUB_WORKSPACE/tools:$PATH"
+          DEPLOY_GTK_VERSION=3 \
+          OUTPUT="$GITHUB_WORKSPACE/qemu-system-arm" \
+            tools/linuxdeploy/AppRun \
+              --appdir AppDir \
+              --desktop-file .github/workflows/qemu-brain.desktop \
+              --plugin gtk \
+              --output appimage
+          ls -la qemu-system-arm
+
+      - name: Package (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          cd build
+          DESTDIR="$PWD/pkg" ninja install
+          ART="$GITHUB_WORKSPACE/out"
+          mkdir -p "$ART/bin" "$ART/share"
+          cp pkg/usr/local/bin/qemu-system-arm "$ART/bin/"
+          cp -r pkg/usr/local/share/qemu "$ART/share/"
+          dylibbundler -od -b \
+            -x "$ART/bin/qemu-system-arm" \
+            -d "$ART/lib" -p @executable_path/../lib
+          cat > "$ART/README.txt" <<'EOF'
+          SHARP Brain QEMU - qemu-system-arm (macOS arm64 build)
+
+          Machines: pw-sh6 (alias: sharp-brain), pw-aj2, pw-aj1
+
+          Run bin/qemu-system-arm in place; it locates the bundled
+          data files in ../share/qemu relative to the executable and
+          loads the bundled dylibs in ../lib.
+
+          Example (PW-SH6/PW-AJ2 eMMC image, read-only boot):
+            ./bin/qemu-system-arm -M pw-sh6 \
+              -drive if=sd,index=0,file=emmc.img,format=raw,snapshot=on
+
+          A GTK window opens.  The mouse works as the touch pen.
+          The binary is unsigned; on first run macOS Gatekeeper may
+          ask you to allow it (right-click > Open).
+          EOF
+          ls -laR "$ART" | head -50
+
+      - name: Package (Windows)
+        if: matrix.name == 'windows'
+        shell: msys2 {0}
+        run: |
+          cd build
+          DESTDIR="$PWD/pkg" ninja install
+          ART="$GITHUB_WORKSPACE/out"
+          mkdir -p "$ART/share"
+          # The DESTDIR layout depends on how the MSYS2 shell
+          # resolves the install prefix (pkg/mingw64/...,
+          # pkg/usr/local/... or pkg/<msys64-root>/usr/local/...);
+          # locate the installed files instead of guessing.
+          EXE=$(find pkg -name qemu-system-arm.exe | head -1)
+          test -n "$EXE"
+          cp "$EXE" "$ART/"
+          # The Windows install layout puts the data files directly
+          # under share/ next to the exe (no share/qemu level); the
+          # binary's relocated data dir expects exactly that.
+          SHR=$(find pkg -type d -name share | head -1)
+          test -n "$SHR"
+          cp -r "$SHR" "$ART/"
+          # Copy the MinGW runtime DLLs the executable depends on.
+          # ntldd prints Windows paths with backslashes; normalize
+          # before grepping, and always merge the core fallback set
+          # (a partial ntldd result must not suppress it: the first
+          # packaged build's exe failed to start in the sanity step
+          # because its DLL set was incomplete).
+          cd "$ART"
+          for dll in $(ntldd -R qemu-system-arm.exe 2>/dev/null | \
+                       tr '\\' '/' | \
+                       grep -oE '/mingw64/bin/[^ ]+\.dll' | sort -u); do
+            cp "$dll" . || true
+          done
+          for dll in libglib-2.0-0.dll libgobject-2.0-0.dll \
+                     libgio-2.0-0.dll libpixman-1-0.dll libpng16-16.dll \
+                     libgtk-3-0.dll libgdk-3-0.dll libatk-1.0-0.dll \
+                     libcairo-2.dll libpango-1.0-0.dll \
+                     libgdk_pixbuf-2.0-0.dll libintl-8.dll \
+                     libiconv-2.dll libffi-8.dll libpcre2-8-0.dll \
+                     zlib1.dll libnettle-8.dll libhogweed-6.dll \
+                     libgmp-10.dll SDL2.dll libepoxy-0.dll \
+                     libharfbuzz-0.dll libfribidi-0.dll libgraphite2.dll \
+                     libthai-0.dll libdatrie-1.dll libX11-6.dll; do
+            cp "/mingw64/bin/$dll" . 2>/dev/null || true
+          done
+          ls *.dll | wc -l
+          cat > README.txt <<'EOF'
+          SHARP Brain QEMU - qemu-system-arm (Windows x86_64 build)
+
+          Machines: pw-sh6 (alias: sharp-brain), pw-aj2, pw-aj1
+
+          Run qemu-system-arm.exe in place; it locates the bundled
+          data files in the share directory next to the executable and
+          loads the DLLs placed next to it.
+
+          Example (PW-SH6/PW-AJ2 eMMC image, read-only boot):
+            qemu-system-arm.exe -M pw-sh6 ^
+              -drive if=sd,index=0,file=emmc.img,format=raw,snapshot=on
+
+          A GTK window opens.  The mouse works as the touch pen.
+          EOF
+          ls -la
+
+      - name: Package artifact (AppImage)
+        if: matrix.name == 'linux-appimage'
+        run: |
+          ART="$GITHUB_WORKSPACE/out"
+          mkdir -p "$ART"
+          cp qemu-system-arm "$ART/"
+          cat > "$ART/README.txt" <<'EOF'
+          SHARP Brain QEMU - qemu-system-arm (Linux x86_64 AppImage, GTK GUI)
+
+          Machines: pw-sh6 (alias: sharp-brain), pw-aj2, pw-aj1
+
+          This is a single-file AppImage: qemu-system-arm with the GTK
+          display, with all runtime libraries bundled.  It runs on
+          common Linux distributions without installing anything.
+          Just make it executable:
+
+            chmod +x qemu-system-arm
+
+          You also need a SHARP Brain eMMC image file (emmc.img),
+          which is NOT included in this package.
+
+          Start the PW-SH6 with the eMMC image attached read-only
+          (snapshot=on discards guest writes; the image file is
+          never modified):
+
+            ./qemu-system-arm -M pw-sh6 \
+              -drive if=sd,index=0,file=emmc.img,format=raw,snapshot=on
+
+          A GTK window opens.  The first boot shows the first-run
+          setup; complete it with the keyboard (n, Down, Down, Enter,
+          Enter) to reach the home launcher.  The mouse works as the
+          touch pen, including the sidebar strip on the right edge.
+
+          A microSD card image can be attached as a second drive:
+              -drive if=sd,index=1,file=sd.img,format=raw
+
+          Drop "snapshot=on" to let the guest write to the image
+          (keep a backup of the pristine image).  Sound is available
+          through ALSA or PulseAudio/PipeWire on the host.
+
+          If FUSE is unavailable on your system, extract and run:
+            ./qemu-system-arm --appimage-extract
+            ./squashfs-root/AppRun -M pw-sh6 \
+              -drive if=sd,index=0,file=emmc.img,format=raw,snapshot=on
+          EOF
+          ls -la "$ART"
+
+      # ---- sanity checks ----
+
+      - name: Sanity check (Linux static)
+        if: matrix.name == 'linux'
+        run: |
+          ART="$GITHUB_WORKSPACE/out"
+          file "$ART/bin/qemu-system-arm"
+          ldd "$ART/bin/qemu-system-arm" || true
+          env -i "$ART/bin/qemu-system-arm" --version
+          env -i "$ART/bin/qemu-system-arm" -M help | grep -E 'pw-sh6|pw-aj2|pw-aj1|sharp-brain'
+
+      - name: Sanity check (AppImage)
+        if: matrix.name == 'linux-appimage'
+        # Extract (no FUSE needed) and run the packaged AppRun in an
+        # empty environment: the GTK display backend must be present
+        # and the Brain machines must be listed.
+        run: |
+          rm -rf /tmp/appimage-check
+          mkdir -p /tmp/appimage-check
+          cd /tmp/appimage-check
+          "$GITHUB_WORKSPACE/qemu-system-arm" \
+            --appimage-extract > /dev/null
+          env -i PATH=/usr/bin:/bin HOME=/tmp squashfs-root/AppRun --version
+          env -i PATH=/usr/bin:/bin HOME=/tmp squashfs-root/AppRun \
+            -display help | grep -x gtk
+          env -i PATH=/usr/bin:/bin HOME=/tmp squashfs-root/AppRun \
+            -M help | grep -E 'pw-sh6|pw-aj2|pw-aj1|sharp-brain'
+
+      - name: Sanity check (macOS)
+        if: matrix.name == 'macos'
+        # Do not execute the packaged binary here: launching the
+        # GTK-linked binary on the headless runner stalls in
+        # GTK/fontconfig first-time initialization (observed: the
+        # step hung >8 minutes after a successful build+package).
+        # The Linux jobs smoke-test the same source's binary.
+        run: |
+          ART="$GITHUB_WORKSPACE/out"
+          file "$ART/bin/qemu-system-arm"
+          test -x "$ART/bin/qemu-system-arm"
+          ls "$ART/lib" | head
+
+      - name: Sanity check (Windows)
+        if: matrix.name == 'windows'
+        shell: msys2 {0}
+        # Do not execute the packaged exe here: launching the
+        # GTK-linked binary on the fresh runner stalls for many
+        # minutes in first-time GTK/fontconfig initialization
+        # (observed on both the macOS and Windows jobs).  Verify
+        # the bundle structure and that no dependency is missing
+        # instead; the Linux jobs smoke-test the same source.
+        run: |
+          ART="$GITHUB_WORKSPACE/out"
+          test -f "$ART/qemu-system-arm.exe"
+          test -d "$ART/share"
+          ls "$ART"/*.dll | wc -l
+          # ntldd reports various system-side names as "not found"
+          # that are not files we ship (ext-ms-*/api-ms-* API-set
+          # forwarders, wpaxholder.dll, HvsiFileTrust.dll, ...).
+          # Fail only when the unresolved DLL actually exists in
+          # the MinGW sysroot, i.e. it is a runtime dependency the
+          # bundle was supposed to include.
+          MISSING=0
+          for name in $(ntldd -R "$ART/qemu-system-arm.exe" | \
+                        grep -i "not found" | awk '{print $1}'); do
+            case "$name" in ext-ms-*|api-ms-*) continue;; esac
+            if [ -f "/mingw64/bin/$name" ]; then
+              echo "unbundled MinGW dependency: $name" >&2
+              MISSING=1
+            fi
+          done
+          exit $MISSING
+
+      # ---- upload ----
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: out
+          if-no-files-found: error
+
+      - name: Show build errors
+        if: failure() && matrix.name != 'windows'
+        run: |
+          LOG="$GITHUB_WORKSPACE/${{ matrix.log }}"
+          if [ -f "$LOG" ]; then
+            grep -E 'error:|FAILED|undefined reference' "$LOG" | head -20 |
+            while IFS= read -r line; do
+              echo "::error::$(printf '%s' "$line" | tr -d '%' | cut -c1-240)"
+            done
+          fi
+          true
+
+      - name: Show build errors (Windows)
+        if: failure() && matrix.name == 'windows'
+        shell: msys2 {0}
+        run: |
+          LOG="$GITHUB_WORKSPACE/${{ matrix.log }}"
+          if [ -f "$LOG" ]; then
+            grep -E 'error:|FAILED|undefined reference' "$LOG" | head -20 |
+            while IFS= read -r line; do
+              echo "::error::$(printf '%s' "$line" | tr -d '%' | cut -c1-240)"
+            done
+          fi
+          true
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.name }}
+          path: |
+            ${{ matrix.builddir }}/meson-logs
+            ${{ matrix.builddir }}/config-host.mak
+            ${{ matrix.log }}
+          if-no-files-found: ignore

@@ -2,10 +2,10 @@
 # (v*) is pushed.
 #
 # The build steps are NOT duplicated here: this workflow calls
-# build-linux.yml as a reusable workflow, then collects the two
-# artifacts that workflow uploads into this same run and attaches
-# them to a GitHub Release for the tag, together with a SHA256SUMS
-# file.
+# build.yml (its Linux jobs only) as a reusable workflow, then
+# collects the two artifacts that workflow uploads into this same
+# run and attaches them to a GitHub Release for the tag, together
+# with a SHA256SUMS file.
 #
 # Why releases, when CI artifacts already exist: artifact downloads
 # are served through per-run signed Azure Blob Storage URLs that
@@ -23,7 +23,7 @@
 # repository is a QEMU fork: do not push upstream QEMU tags (also
 # v*) to this remote, or they would trigger a release build too.
 
-name: Release (sharp-brain)
+name: Release
 
 on:
   push:
@@ -35,8 +35,10 @@ permissions:
 
 jobs:
   build:
-    name: Build Linux packages (build-linux.yml)
-    uses: ./.github/workflows/build-linux.yml
+    name: Build
+    uses: ./.github/workflows/build.yml
+    with:
+      only: linux
     permissions:
       contents: read
 
@@ -56,13 +58,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir release-assets
-          cp "dist-in/qemu-system-arm-brain-linux-x86_64-appimage/qemu-system-arm-brain-linux-x86_64.AppImage" \
+          cp "dist-in/qemu-system-arm/qemu-system-arm" \
              release-assets/
-          tar -czf release-assets/qemu-system-arm-brain-linux-x86_64.tar.gz \
-            -C dist-in qemu-system-arm-brain-linux-x86_64
+          tar -czf release-assets/qemu-system-arm-linux.tar.gz \
+            -C dist-in qemu-system-arm-linux
           cd release-assets
-          sha256sum qemu-system-arm-brain-linux-x86_64.AppImage \
-                    qemu-system-arm-brain-linux-x86_64.tar.gz > SHA256SUMS
+          sha256sum qemu-system-arm \
+                    qemu-system-arm-linux.tar.gz > SHA256SUMS
           cat SHA256SUMS
           ls -la
 

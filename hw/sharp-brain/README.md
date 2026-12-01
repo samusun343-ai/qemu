@@ -31,15 +31,14 @@ data (LCD panel, keyboard matrix, touch wiring).
 
 ## Prebuilt binaries (CI artifacts and releases)
 
-The `Build Linux (sharp-brain)` workflow
-(`.github/workflows/build-linux.yml`) builds two Linux x86_64 packages
-on every push to `brain`:
+The `Build` workflow (`.github/workflows/build.yml`) builds
+packages for Linux, macOS and Windows on every push to `brain`.
+The two Linux x86_64 packages are:
 
-* `qemu-system-arm-brain-linux-x86_64-appimage` — a single-file
-  AppImage with the GTK display (the primary desktop distribution),
-  and
-* `qemu-system-arm-brain-linux-x86_64` — a statically linked headless
-  build (`bin/qemu-system-arm` plus the `share/qemu` data files).
+* `qemu-system-arm` — a single-file AppImage with the GTK display
+  (the primary desktop distribution), and
+* `qemu-system-arm-linux` — a statically linked headless build
+  (`bin/qemu-system-arm` plus the `share/qemu` data files).
 
 Tagged versions (`v*`) are additionally published as GitHub Releases
 by `.github/workflows/release.yml`, with the AppImage, a tarball of
@@ -75,8 +74,8 @@ published next to it:
 * CI artifact: the run's artifact list shows each artifact's
   SHA-256 digest.
 
-    sha256sum qemu-system-arm-brain-linux-x86_64.AppImage        # Linux
-    certutil -hashfile qemu-system-arm-brain-linux-x86_64.AppImage SHA256
+    sha256sum qemu-system-arm        # Linux
+    certutil -hashfile qemu-system-arm SHA256
 
 If the hashes match, the file is bit-identical to what CI built
 from the public source in this repository.
