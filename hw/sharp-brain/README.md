@@ -238,195 +238,231 @@ SHARP's PW-SS6/SH6/SB6 Quick Reference):
 
 The blue legends printed next to the QWERTY keys are the symbols
 layer, typed on the real keyboard by holding 記号 (row2 col4)
-together with the base key:
+together with the base key. Of those legends only the digits
+take part in the host mapping:
 
-    Q=1  W=2  E=3  R=4  T=5  Y=6  U=7  I=8  O=9  P=0
-    D=`  F==  G=\  H=;  J='  K=[  L=]  N="  M=.  Minus=/
+Q=1 W=2 E=3 R=4 T=5 Y=6 U=7 I=8 O=9 P=0
 
-Holding Shift as well gives the US-shifted forms of those glyphs
-(! @ # $ % ^ & * ( ) ~ + | : " { } < > ? and _ on Minus).  The
-special keys （履歴， PageUp, My辞書, Home, 削除, Shift, 一覧，
-国語, 音声, 英和） have identity entries in the symbols layer,
-which is what makes the two-stage function combos work: 記号+Home
-= 検索 (search), 記号+一覧 = マーカー (marker), 記号+英和 =
-英和/和英 toggle, 記号+音声 = 文字切替.
+The remaining printed legends (`, =, \,;, ', [,], ",., / and
+their shifted forms) have no host-key path: the Brain has no
+punctuation keys, and no chord of matrix contacts produces
+those glyphs in the guest -- the guest layout's ToUnicode
+tables only map the OEM and digit VKs of a PC keyboard, which
+have no physical keys on this device, and 記号 is not a
+ToUnicode modifier (the guest keybd driver reports it as F12;
+see the header of brain-kbd.c). The one punctuation glyph the
+device does type is "_", the shifted form of its only
+punctuation key, Minus (the guest layout maps VK_OEM_MINUS to
+"-"/"_"), reached as Shift+Minus.
 
-Host keyboard -> guest mapping policy (brain-kbd.c, layout
-"pw-sh6"): letters map 1:1 QWERTY; digits and punctuation are
-produced by holding the 記号 contact together with the base key,
-exactly like the real keyboard; Brain-only keys are reached
-through Ctrl+letter combinations (below).  Everything on the
-physical keyboard is reachable this way.
+Host keyboard -> guest mapping (brain-kbd.c, layout "pw-sh6";
+tables `pwsh6_direct` / `pwsh6_combo`, resolved per key-down in
+`brain_kbd_event()`; host keys arrive as Linux keycodes via
+ui/input.c). The mapping is designed to be recalled, not
+memorized entry by entry:
 
-Host keycodes are positional, and the glyph printed on a
-positional key differs between US and JIS keyboards (the keycode
-that is "[" on a US keyboard is "@" on a JIS one).  The device
-property
+* Keys the Brain has map 1:1 (letters, Space, Enter,
+Backspace, arrows, Shift, Minus). Esc closes the 戻る
+contact (SHARP's manuals call that key the "Escape key"),
+the host Home / PageUp / PageDown keys close the same-named
+contacts, and Delete closes the 削除 contact, like
+Backspace.
+* Digits are the blue legends above: a digit key holds the
+記号 contact plus the base letter contact, exactly like
+typing it on the real device. A held host Shift does not
+turn the chord into a "!" chord (the entries carry NOSHIFT):
+Shift+1 is still "1".
+* The Brain-specific keys each have two routes: a single
+F-row key, and a Ctrl combination whose letter is the
+function's initial (tables below).
 
-    -global brain-kbd.host-layout=jis     (default)
-    -global brain-kbd.host-layout=us
+The `host-layout` device property ("jis" by default, or "us")
+is still accepted for compatibility but no longer changes any
+assignment: with the punctuation chords gone, US and JIS hosts
+resolve identically.
 
-selects which printing the mapping follows, so the glyph on the
-host key is the glyph that gets typed.  The default is "jis": the
-Brain is a Japanese-market device.  Layout differences:
+Direct host keys:
 
-* Five positional keys get different chords in JIS mode:
-  KEY_EQUAL "^" (US: "="), KEY_LEFTBRACE "@" (US: "["),
-  KEY_RIGHTBRACE "[" (US: "]"), KEY_BACKSLASH "]" (US: "\"),
-  KEY_APOSTROPHE ":" (US: "'").
-* Shifted glyphs: in US mode every shifted glyph follows from the
-  plain chord plus the passed-through host Shift contact.  JIS
-  mode has its own shifted table for the keys whose shifted
-  printing differs: 2 `"`, 6 `&`, 7 `'`, 8 `(`, 9 `)`, Minus `=`,
-  Equal `~`, Leftbrace `` ` ``, Semicolon `+`, Apostrophe `*`.
-  (The 7/`'` and Minus/`=` cases live on the *plain* symbols layer
-  although the JIS key needs Shift for them, so the model
-  suppresses the host Shift contact while they are held.)
-* Keys that only exist on JIS (or ISO) keyboards have explicit
-  assignments in both layouts -- none of them is a dead key:
-  Yen -> 記号+G (`\`; with Shift `|`, the key's own shifted
-  legend; the Brain has no ¥ legend), Ro -> Shift+Minus (`_`),
-  Henkan -> Space (the Brain Space key is スペース・変換）,
-  Muhenkan -> Space, Zenkakuhankaku -> the 記号 key itself,
-  KatakanaHiragana -> 記号, 102nd -> `\`, KPComma -> 記号+N (`,`).
+| host key(s) | Brain key (row, col) |
+|---|---|
+| A-Z | the same letter |
+| Minus, KpMinus | Minus (6,0) |
+| Space | Space (6,3) |
+| Enter, KpEnter | Enter (5,3) |
+| Backspace, Delete | 削除 (4,0) |
+| Up / Down / Left / Right | (3,3) / (1,3) / (2,3) / (4,3) |
+| Left/Right Shift | Shift (4,4) |
+| Esc | 戻る (0,3) |
+| Home | Home (3,6) |
+| PageUp / PageDown | (1,4) / (3,4) |
+| 1..0, Kp1..Kp0 | 記号 + Q/W/E/R/T/Y/U/I/O/P (the digits) |
+| Ro (JIS) | "_" (Shift+Minus forced) |
+| Henkan, Muhenkan (JIS) | Space (the Brain Space key is スペース・変換) |
+| Zenkakuhankaku, KatakanaHiragana (JIS) | 記号 itself (2,4) |
 
-Complete host-key table (plain keys; S = the chord also holds
-記号, Sh = the chord also holds Shift):
+F row (the Brain-specific keys, one key per function, in a
+fixed order):
 
-| host key(s) | result | note |
-|---|---|---|
-| A..Z (QWERTY letters) | direct 1:1 | the 26 matrix letter keys |
-| Space, Enter/KpEnter, Backspace | direct | |
-| Delete | 削除 (row4 col0) | alias for the Brain Backspace key |
-| Up/Down/Left/Right | direct | the 4-way cursor pad |
-| Left/Right Shift | Shift | either one; refcounted |
-| Esc | 戻る (row0 col3) | SHARP calls this key the "Escape key" |
-| Home | Home (row3 col6) | |
-| PageUp / PageDown | row1 col4 / row3 col4 | direct |
-| Insert | 履歴 (row1 col2) | alias for History |
-| Minus / KpMinus | Minus | direct |
-| 1..0, Kp0..Kp9 | S + Q/W/E/R/T/Y/U/I/O/P | the blue digit legends |
-| ` = [ ] \ ; ' , . / and Kp operators | S + base key | the blue symbol legends |
-| JIS-only keys (Yen, Ro, Henkan, ...) | see above | |
+| host key | Brain key (row, col) |
+|---|---|
+| F1 | 戻る (0,3) |
+| F2 | 履歴 (1,2) |
+| F3 | Home (3,6) |
+| F4 | My辞書 (3,2) |
+| F5 | 国語 (5,6) |
+| F6 | 英和 (6,6) |
+| F7 | 一覧 (5,2) |
+| F8 | マーカー = 一覧+記号 |
+| F9 | 検索 = Home+記号 |
+| F10 | 音声 (6,4) |
+| F12 | 記号 (2,4) -- the guest keybd driver reports 記号 as F12 |
+| F11 | (unassigned) |
 
-Ctrl combinations for the Brain-only keys:
+The GTK frontend does not steal any F key (it disables the
+default F10 menu accelerator itself, ui/gtk.c), and every F
+key above was exercised against the guest (see the
+verification table below).
 
-| combo | contact | meaning |
-|---|---|---|
-| Ctrl+B | 戻る | back (same contact as Esc) |
-| Ctrl+H | 履歴 | History |
-| Ctrl+D | My辞書 | my dictionary |
-| Ctrl+L | 一覧 | list |
-| Ctrl+K | 国語 | Japanese dictionary |
-| Ctrl+J | 英和 | English-Japanese dictionary |
-| Ctrl+V | 音声 | voice |
-| Ctrl+S | 記号 (hold) | symbols modifier itself: hold it, then press Home/一覧/英和/音声 for 検索/マーカー/toggle/文字切替 |
-| Ctrl+M | 一覧 + S | マーカー (marker) |
-| Ctrl+F | Home + S | 検索 (search) |
+Ctrl combinations (Ctrl itself makes no contact; it only
+selects the combo table. A Ctrl+letter with no entry falls
+through to the plain key: Ctrl+O types "o"):
 
-Intentionally unmapped host keys (the matrix has no contact for
-them): Tab, CapsLock, F1-F12, Alt, Meta, End, Print, ScrollLock,
-Pause, Compose.  Power is not a matrix key at all (it is the
-PSWITCH pin).
+| combo | Brain key |
+|---|---|
+| Ctrl+B | 戻る (Back) |
+| Ctrl+H | 履歴 (History) |
+| Ctrl+D | My辞書 (Dictionary) |
+| Ctrl+L | 一覧 (List) |
+| Ctrl+M | マーカー (Marker) = 一覧+記号 |
+| Ctrl+F | 検索 (Find) = Home+記号 |
+| Ctrl+K | 国語 (Kokugo) |
+| Ctrl+E | 英和 (English) |
+| Ctrl+V | 音声 (Voice) |
+| Ctrl+S | 記号 (Symbol) |
+| Ctrl+Home | Home |
+| Ctrl+Up | PageUp |
+| Ctrl+Down | PageDown |
 
-Documented approximations: JIS Shift+0 types a plain "0" (the JIS
-key has no shifted glyph of its own); in JIS mode the Grave key
-(which a JIS keyboard does not have) keeps its US chord; the Yen
-key produces `\` / `|` because the Brain has no ¥ legend.
+Unassigned host keys (no Brain counterpart; pressing them
+does nothing): F11, Tab, CapsLock, Alt, Meta, End, Insert,
+PrintScreen, ScrollLock, Pause, NumLock, the numpad operators
+(KpPlus, KpDot, KpAsterisk, KpSlash, KpEqual, KpComma), the
+JIS Yen key, and every punctuation key except Minus. Power
+is not a matrix key at all (it is the PSWITCH pin).
+
+#### Keyboards that lack keys
+
+PC keyboards come in (at least) two families -- full-size
+boards with a numpad, and compact laptop layouts without one
+-- and compact layouts often hide the F row, Home and
+PageUp/PageDown behind an Fn layer or drop them entirely.
+The mapping is arranged so that no function depends on such a
+key:
+
+* Numpad: every numpad key duplicates a main-keyboard key
+(digits, Minus, Enter); nothing is numpad-only.
+* F row missing or behind Fn: every F-row function is also
+on a Ctrl combination that uses only letters -- F1 戻る =
+Ctrl+B, F2 履歴 = Ctrl+H, F3 Home = Ctrl+Home, F4 My辞書 =
+Ctrl+D, F5 国語 = Ctrl+K, F6 英和 = Ctrl+E, F7 一覧 =
+Ctrl+L, F8 マーカー = Ctrl+M, F9 検索 = Ctrl+F, F10 音声 =
+Ctrl+V, F12 記号 = Ctrl+S.
+* Home / PageUp / PageDown missing: Home = the Home key or
+Ctrl+Home, PageUp = Ctrl+Up, PageDown = Ctrl+Down.
+* Esc missing (some compact boards): 戻る = F1 or Ctrl+B.
 
 Model behaviours worth knowing:
 
 * Key-down mappings are latched per host key and contacts are
-  refcounted.  Releasing Ctrl before the letter key (or pressing
-  it after) therefore cannot leave a combo contact stuck closed,
-  and overlapping symbols-layer keys keep the 記号 contact held
-  until the last one is released.  Ctrl/Shift state is tracked per
-  physical key, so frontend autorepeat of a held modifier cannot
-  inflate it (a held Ctrl used to make every later key a combo
-  key).
+refcounted. Releasing Ctrl before the letter key (or pressing
+it after) therefore cannot leave a combo contact stuck closed,
+and overlapping symbols-layer keys keep the 記号 contact held
+until the last one is released. Ctrl/Shift state is tracked per
+physical key, so frontend autorepeat of a held modifier cannot
+inflate it (a held Ctrl used to make every later key a combo
+key).
 * The Shift contact is driven by a single sync function: it is
-  closed when a host Shift key is down or a chord forces it
-  (Ro `_`, the JIS `^`/`@`/`:` chords), and opened while a chord
-  whose glyph sits on the plain symbols layer suppresses it
-  (JIS Shift+7 `'` etc.).
+closed when a host Shift key is down or a chord forces it
+(Ro "_"), and opened while a digit chord suppresses the host
+Shift (NOSHIFT), so Shift+1 stays the two-contact digit chord.
 * In the WinCE search fields the 記号 key is an app-visible
-  keystroke, not a silent modifier: a bare press inserts "～" (the
-  blank-word operator, as in SHARP's manual: the Symbol key
-  "enters symbols such as ? or ～"), so a host digit keypress
-  appears there as "～" followed by the plain letter.  That is
-  the guest software treating the physically faithful chord.
-  The model delivers the chord the way a typist does -- modifier
-  contact first, base contact after the guest has had time to
-  latch the modifier (see the chord-timing note below) -- so the
-  pair always comes out in human press order; an earlier build
-  closed both contacts in the same instant and the guest
-  reported them in matrix scan order, which for base keys in
-  rows above the 記号 row produced the reversed "<char>～"
-  artifact.
+keystroke, not a silent modifier: a bare press inserts "～" (the
+blank-word operator, as in SHARP's manual: the Symbol key
+"enters symbols such as? or ～"), so a host digit keypress
+appears there as "～" followed by the plain letter. That is
+the guest software treating the physically faithful chord.
+The model delivers the chord the way a typist does -- modifier
+contact first, base contact after the guest has had time to
+latch the modifier (see the chord-timing note below) -- so the
+pair always comes out in human press order; an earlier build
+closed both contacts in the same instant and the guest
+reported them in matrix scan order, which for base keys in
+rows above the 記号 row produced the reversed "<char>～"
+artifact.
 * Chord timing (WinCE scan direction): a symbols chord's
-  modifier contacts land at key-down and its base contact is
-  queued until the guest has swept the matrix with the modifiers
-  down and a minimum stagger (200 ms; 300 ms wall-clock fallback)
-  has elapsed.  Keys pressed meanwhile queue behind the chord
-  untouched, so the guest sees every key in host order, and a
-  key released while queued is released just after its base
-  lands, so the chord always completes whole.  In the Brainux
-  scan direction chords stay atomic (that driver folds only
-  same-scan chords).
+modifier contacts land at key-down and its base contact is
+queued until the guest has swept the matrix about twice with
+the modifiers down (~28 row-drive transitions counted from
+its scan activity), with a 90 ms wall-clock fallback for a
+guest that is not sweeping. Keys pressed meanwhile queue
+behind the chord untouched, so the guest sees every key in
+host order, and a key released while queued is released just
+after its base lands, so the chord always completes whole.
+In the Brainux scan direction chords stay atomic (that
+driver folds only same-scan chords).
 * Brainux's brain-kbd-gpio folds the symbols layer in the driver
-  and never reports the 記号 key itself.  Two measured quirks of
-  that driver (properties of the guest driver, identical on real
-  hardware): within one scan pass the symbols layer only applies
-  to rows below the 記号 row -- chords on rows 0-1 report their
-  base key, and other keys in the 記号 row itself are not
-  reported; and while 記号 or Shift is held, other contacts in
-  its row are not reported (e.g. Shift+A types nothing on
-  Brainux).  The evdev audit in the project's regression set
-  (p27linux.py) encodes the measured behaviour per key.
+and never reports the 記号 key itself. Two measured quirks of
+that driver (properties of the guest driver, identical on real
+hardware): within one scan pass the symbols layer only applies
+to rows below the 記号 row -- chords on rows 0-1 report their
+base key, and other keys in the 記号 row itself are not
+reported; and while 記号 or Shift is held, other contacts in
+its row are not reported (e.g. Shift+A types nothing on
+Brainux). The evdev audit in the project's regression set
+(p27linux.py) encodes the measured behaviour per key.
 
-Guest-UI verification (2026-11-18, WinCE on pw-aj2 + the
-Brainux evdev audit, 129 tests x jis/us, 0 fails).  Every
-physical key's host path was exercised in the WinCE UI:
+Guest-UI verification (2026-12-02, WinCE on pw-aj2, local
+build run in the user's launch form -- GUI, snapshot=on, no
+extra options -- with keys injected through the real GTK
+window via XTest). Every assignment of the current mapping
+was exercised:
 
-| Brain key | host path | verified effect in WinCE |
-|---|---|---|
-| A-Z letters | direct | type into the search field (full alphabet in order) |
-| Space | Space / Henkan / Muhenkan | 変換・確定 in the Japanese field (commits the segment; no literal space) |
-| Enter | Enter | executes the search / opens the entry |
-| 削除 | Backspace / Delete | Backspace deletes left; Delete forward-deletes (field "…ab" -> Left, Delete -> "…a") |
-| 戻る | Esc / Ctrl+B | steps back one screen (entry -> results -> search) |
-| Home | Home | returns to the launcher from every app tried |
-| 履歴 | Ctrl+H / Insert | opens the 履歴 list (shows looked-up words, e.g. "G英和: aplenty") |
-| My辞書 | Ctrl+D | opens the registered dictionary (ニューワイド学習百科事典 on the stock image) |
-| 国語 | Ctrl+K | opens 旺文社標準国語辞典 |
-| 英和 | Ctrl+J | opens ベーシックジーニアス英和辞典 |
-| 一覧 | Ctrl+L | opens 一覧から選ぶ |
-| 音声 | Ctrl+V | in an entry, enters the pronunciation mode ([決定]で発音， volume display) |
-| Up/Down | direct | moves the selection in lists and fields |
-| Left/Right | direct | moves the cursor in fields; switches the category tab in 一覧から選ぶ |
-| PageUp/PageDown | direct | scrolls a long dictionary entry by a page (and back, pixel-exact) |
-| Shift | host Shift | capital chord delivered (the search app lowercases its field; ATR shows the same letters uppercase -- app-side casing) |
-| 記号 | Ctrl+S hold / Zenkakuhankaku / KatakanaHiragana | in search fields inserts the blank-word "～" by design (see above) |
-| digits/symbols | host digit/punct keys (chords) | modifier-first pair in search fields (see above); folded by the driver on Brainux (evdev audit) |
+| assignment | verified effect in WinCE |
+|---|---|
+| F5, Ctrl+K | opens 旺文社標準国語辞典 (identical screens) |
+| F6, Ctrl+E | opens ベーシックジーニアス英和辞典 (identical screens) |
+| F4, Ctrl+D | opens the registered My辞書 dictionary (ニューワイド学習百科事典 on the stock image; identical screens) |
+| F7, Ctrl+L | opens 一覧から選ぶ (identical screens) |
+| F1, Ctrl+B | steps back one screen (英和辞典 -> 英語系 list; 一覧 -> Home) |
+| F3, Ctrl+Home | returns to Home from a dictionary screen |
+| F2 | on Home with an empty history, shows the "履歴はありません" notice |
+| Ctrl+H | in a dictionary, opens the 履歴 view listing the looked-up word (あい) |
+| F12, Ctrl+S | in the shell search field, inserts the blank-word "～"; a second F12 press gives the wildcard "?" (the guest's own symbol-key behaviour) |
+| F8, Ctrl+M / F9, Ctrl+F | deliver the マーカー / 検索 chords (一覧+記号 / Home+記号; contact-level log confirms both routes resolve identically). In the shell the staggered chord surfaces as its base key's action, as with any physical chord |
+| F10 | delivers the 音声 contact (the same contact Ctrl+V exercises below); the GTK menu bar does not open -- F10 is not stolen by the frontend |
+| Ctrl+V | in an 英和 entry, enters the pronunciation mode (：[決定]で発音,) |
+| Ctrl+Down / Ctrl+Up | pages a long candidate list down / up in 一括検索 |
+| Ctrl+O | types the letter "o" (お) -- Ctrl+letters without an entry fall through to the plain key |
+| F11 | no contact, no effect (unassigned) |
+| letters, digits, Esc, Home, PageUp/PageDown keys, JIS keys | unchanged paths, re-verified in passing (wizard navigation by keyboard alone, search input) |
 
-Two-stage sub-functions (記号+Home = 検索， 記号+一覧 =
-マーカー, 記号+英和 = 英和/和英 toggle, 記号+音声 = 文字切替）:
-the model delivers the physical chords (Ctrl+F / Ctrl+M
-combos, or hold 記号 via Ctrl+S and press the key), and the
-Brainux driver reports the sub-function codes for them (evdev
-audit).  The chords are delivered as genuine matrix chords;
-driver-level tracing (p33, gdb breakpoints at the guest scan
-thread, GetEventEx2 and KeybdDriverVKeyToUnicode) proves the
-WinCE keyboard driver and GWES pass the chord through as
-VK_F12 (記号) + the key's primary VK with no sub-function
-decode -- the driver's table-layer machinery is never
-activated, and its only latch is sticky-Shift.  The stock
-apps answer with the primary function in all tested contexts
-and timings (atomic and staggered delivery, long holds,
-dictionary search and entry views), so the sub-functions
-appear to be a guest-software binding the stock image does
-not exercise; the functions themselves exist in WinCE as
-touch tools (e.g. the dictionary entry-view toolbar).
+Two-stage sub-functions (記号+Home = 検索, 記号+一覧 =
+マーカー, 記号+英和 = 英和/和英 toggle, 記号+音声 =
+文字切替): the model delivers these as genuine matrix chords
+(F9/F8, Ctrl+F/Ctrl+M, or hold 記号 via F12/Ctrl+S and press
+the key). Driver-level tracing in the original project (p33,
+gdb breakpoints at the guest scan thread, GetEventEx2 and
+KeybdDriverVKeyToUnicode) showed the WinCE keyboard driver and
+GWES pass a chord through as VK_F12 (記号) + the key's primary
+VK with no sub-function decode -- the driver's table-layer
+machinery is never activated, and its only latch is
+sticky-Shift. The stock apps answer with the primary function
+in all tested contexts and timings (atomic and staggered
+delivery, long holds, dictionary search and entry views), so
+the sub-functions appear to be a guest-software binding the
+stock image does not exercise; the functions themselves exist
+in WinCE as touch tools (e.g. the dictionary entry-view
+toolbar).
 
 ## WinCE suspend/resume (works end to end)
 
