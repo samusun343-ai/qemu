@@ -80,15 +80,23 @@
 #define BM_RTC_STAT_ALARM_PRESENT  (1u << 30)
 #define BM_RTC_STAT_WATCHDOG_PRESENT (1u << 29)
 
-/* The seconds counter starts from 0 (unset): a real i.MX28 RTC with no
- * battery backup reads 0 at power-on, and the WinCE RTC driver treats
- * that as "date/time not set", returning its 2000-01-01 12:00 default
- * so the guest shows the first-time date/time setup screen. A valid
- * date here (e.g. the 2012-05-07 kernel-build date) makes the guest
- * skip setup and land straight in the home, whose activation is then
- * blocked (Issue B) with no setup flow to drive it. The uploaded
- * qemu-brain build (boottest81) returns unset and shows setup. */
-#define RTC_DEFAULT_EPOCH_SECONDS  0ULL
+/*
+ * The guest's RTC PDD counts HW_RTC_SECONDS from a 2000-01-01 epoch,
+ * not the Unix epoch, and treats the counter as naive local time.
+ * Measured on the wire: with a Unix-epoch seed the PDD converts the
+ * counter to a year-2056 date, and the OAL's boot-time RTC init
+ * (OALIoCtlHalInitRTC) then resets the counter to the "last known
+ * time" record EBOOT hands over in the boot-args block (signature
+ * 0x3037, sourced from card sector 66) whenever the counter is more
+ * than 30 days ahead of that record -- on a factory image the record
+ * holds the 2020-01-01 first-run default, which the shell then
+ * presents as its date/time setup page.  A counter of 0 likewise
+ * reads back as 2000-01-01 00:00 (shown as "12:00 AM"), which the
+ * guest treats as "date/time not set".  MXS_RTC_PDD_EPOCH_UNIX is
+ * the Unix-epoch timestamp of the PDD's epoch, for converting a
+ * wall-clock time into a counter value.
+ */
+#define MXS_RTC_PDD_EPOCH_UNIX  946684800LL   /* 2000-01-01 00:00:00 */
 
 OBJECT_DECLARE_SIMPLE_TYPE(MxsRtcState, MXS_RTC)
 
@@ -356,13 +364,26 @@ static void rtc_reset(DeviceState *dev)
          * on the real unit it is set once by the user and then keeps
          * running across power cycles, so a cold start never sees the
          * unset (epoch 0) value on a device that has been through its
-         * first-run setup.  Seed it from the host wall clock, the way
-         * QEMU's PC RTC is seeded, so the guest clock is valid at
-         * every launch; the guest can still overwrite it by writing
-         * HW_RTC_SECONDS.
+         * first-run setup.  Seed it from the host wall clock so the
+         * guest clock is valid at every launch; the guest can still
+         * overwrite it by writing HW_RTC_SECONDS.  The value must be
+         * in the guest PDD's frame (naive local time counted from
+         * the 2000-01-01 epoch, see MXS_RTC_PDD_EPOCH_UNIX): a
+         * Unix-epoch seed converts to a year-2056 date in that frame,
+         * which the OAL's boot-time RTC init treats as a corrupt
+         * clock and resets to the card's last-known-time record, so
+         * the guest never shows the host time.
          */
-        s->epoch_seconds =
-            (uint64_t)(qemu_clock_get_ns(QEMU_CLOCK_HOST) / 1000000000);
+        {
+            GDateTime *now = g_date_time_new_now_local();
+            int64_t local_seconds = g_date_time_to_unix(now) +
+                (int64_t)(g_date_time_get_utc_offset(now) /
+                          G_TIME_SPAN_SECOND);
+
+            g_date_time_unref(now);
+            s->epoch_seconds = local_seconds > MXS_RTC_PDD_EPOCH_UNIX ?
+                (uint64_t)(local_seconds - MXS_RTC_PDD_EPOCH_UNIX) : 0;
+        }
         s->ms_base_ns = s->sec_base_ns;
         s->ms_offset = 0;
         /*
