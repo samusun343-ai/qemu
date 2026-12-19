@@ -159,7 +159,7 @@ static bool tctish_release_everything;
  * answers success but leaves the mapping where it was. Growing past a release
  * is therefore impossible there until the next launch.
  */
-static bool tctish_ever_unprotected;
+static bool G_GNUC_UNUSED tctish_ever_unprotected;
 
 /*
  * Whether everything after the buffer's first page is purgeable, in pieces of
@@ -206,7 +206,7 @@ static bool tctish_needs_preparing;
  * For giving memory up. A page that is only partly past the boundary is still
  * partly in use, and handing it back would take live code with it.
  */
-static bool tctish_pages_within(char **start, size_t *length)
+static bool G_GNUC_UNUSED tctish_pages_within(char **start, size_t *length)
 {
     uintptr_t page = qemu_real_host_page_size();
     uintptr_t begin = ROUND_UP((uintptr_t)*start, page);
@@ -2180,7 +2180,7 @@ size_t tctish_code_cache_release_attempts(void)
  * it moves. Measured on device: counted first, a 512 MiB release was still
  * under way when the app looked, and read back as having given nothing.
  */
-static void tctish_release_attempted(void)
+static void G_GNUC_UNUSED tctish_release_attempted(void)
 {
     qatomic_store_release(&tctish_release_attempts,
                           tctish_release_attempts + 1);
