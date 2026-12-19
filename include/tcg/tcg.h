@@ -268,7 +268,9 @@ typedef enum TCGTempKind {
 } TCGTempKind;
 
 typedef struct TCGTemp {
-    TCGReg reg:8;
+    /* unsigned int, not TCGReg: TCTI's register masks make the enum
+     * wider than the bitfield, which GCC rejects with -Werror. */
+    unsigned int reg:8;
     TCGTempVal val_type:8;
     TCGType base_type:8;
     TCGType type:8;
