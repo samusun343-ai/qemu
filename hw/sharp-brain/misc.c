@@ -292,7 +292,7 @@ static bool pxp_read_guest(hwaddr buf, uint8_t *out, uint32_t len)
                                                      buf + off,
                                                      len - off);
         if (!sec.mr || !memory_region_is_ram(sec.mr) ||
-            int128_is_zero(sec.size)) {
+            !int128_nz(sec.size)) {
             return false;
         }
         uint32_t chunk = len - off;
