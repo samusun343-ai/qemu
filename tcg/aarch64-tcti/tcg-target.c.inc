@@ -43,8 +43,7 @@
 #include "tcti-gadget-defs.h"
 #include "trace/trace-accel_tcg.h"
 
-/* The helper the lookup gadgets stand in for (accel/tcg/tcg-runtime.h). */
-const void *helper_lookup_tb_ptr(CPUArchState *env);
+/* The helper the lookup gadgets stand in for is declared by helper-head. */
 
 /* Grab our gadget headers. */
 #include "tcti_gadgets.h"
