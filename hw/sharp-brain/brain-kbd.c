@@ -999,8 +999,7 @@ static bool brain_kbd_chord_land_head(BrainKbdState *s)
     if (s->chord_qstate[key] == 1) {
         uint64_t held = now - s->chord_down_ns[key];
 
-        if (!((s->chord_scan_ticks >= BRAIN_KBD_CHORD_SCAN_TICKS &&
-               held >= BRAIN_KBD_CHORD_MIN_MS * SCALE_MS) ||
+        if (!(s->chord_scan_ticks >= BRAIN_KBD_CHORD_SCAN_TICKS ||
               held >= BRAIN_KBD_CHORD_FALLBACK_MS * SCALE_MS)) {
             return false;
         }

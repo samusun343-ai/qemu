@@ -402,6 +402,7 @@ bool warn_report_once_cond(bool *printed, const char *fmt, ...)
     return true;
 }
 
+#if 0 /* QEMU log handler disabled to prevent deadlock with SPICE logging */
 static char *qemu_glog_domains;
 
 static void qemu_log_func(const gchar *log_domain,
@@ -440,6 +441,8 @@ static void qemu_log_func(const gchar *log_domain,
         break;
     }
 }
+
+#endif
 
 void error_init(const char *argv0)
 {

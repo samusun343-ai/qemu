@@ -51,8 +51,7 @@
 #include <paths.h>
 #include <sys/param.h>
 #include <sys/mount.h>
-#if defined(HAVE_HOST_BLOCK_DEVICE) && !defined(CONFIG_IOS)
-#include <paths.h>
+#if !defined(CONFIG_IOS)
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOBSD.h>
 #include <IOKit/storage/IOMediaBSDClient.h>
@@ -61,6 +60,7 @@
 //#include <IOKit/storage/IOCDTypes.h>
 #include <IOKit/storage/IODVDMedia.h>
 #include <CoreFoundation/CoreFoundation.h>
+#endif
 #endif
 
 #ifdef __sun__

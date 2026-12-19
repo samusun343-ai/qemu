@@ -24,7 +24,34 @@
 
 #include "qemu/osdep.h"
 #if defined(CONFIG_LIBUCONTEXT)
+/* glibc's <signal.h> (via osdep.h) defines the same REG_* names */
+#undef REG_R8
+#undef REG_R9
+#undef REG_R10
+#undef REG_R11
+#undef REG_R12
+#undef REG_R13
+#undef REG_R14
+#undef REG_R15
+#undef REG_RDI
+#undef REG_RSI
+#undef REG_RBP
+#undef REG_RBX
+#undef REG_RDX
+#undef REG_RAX
+#undef REG_RCX
+#undef REG_RSP
+#undef REG_RIP
+#undef REG_EFL
+#undef REG_CSGSFS
+#undef REG_ERR
+#undef REG_TRAPNO
+#undef REG_OLDMASK
+#undef REG_CR2
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wstrict-prototypes"
 #include <libucontext/libucontext.h>
+#pragma GCC diagnostic pop
 #define ucontext_t libucontext_ucontext_t
 #define getcontext libucontext_getcontext
 #define setcontext libucontext_setcontext

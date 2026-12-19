@@ -33,7 +33,7 @@
 #define HAVE_SPICE_MAC_CGL
 #endif
 #endif
-#ifdef CONFIG_EGL
+#if defined(CONFIG_EGL) && defined(CONFIG_IOSURFACE)
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #endif
@@ -1554,8 +1554,7 @@ static void qemu_spice_gl_scanout_texture(DisplayChangeListener *dcl,
         res = spice_iosurface_resize(ssd, backing_width, backing_height,
                                      'BGRA');
         if (res < 0) {
-            fprintf(stderr, "%s: failed to create IOSurface
-", __func__);
+            fprintf(stderr, "%s: failed to create IOSurface\n", __func__);
             return;
         }
         ssd->tex_id = tex_id;
@@ -1586,8 +1585,7 @@ static void qemu_spice_gl_scanout_texture(DisplayChangeListener *dcl,
         ssd->scanout_last_h = h;
         fd = spice_iosurface_create_fd(ssd, &fourcc);
         if (fd < 0) {
-            fprintf(stderr, "%s: failed to get fd for texture
-", __func__);
+            fprintf(stderr, "%s: failed to get fd for texture\n", __func__);
             return;
         }
         trace_qemu_spice_gl_scanout_texture(ssd->qxl.id, w, h, fourcc);
@@ -1605,8 +1603,7 @@ static void qemu_spice_gl_scanout_texture(DisplayChangeListener *dcl,
 
         if (!egl_dmabuf_export_texture(tex_id, fd, offset, stride, &fourcc,
                                        &num_planes, &modifier)) {
-            fprintf(stderr, "%s: failed to export dmabuf for texture
-",
+            fprintf(stderr, "%s: failed to export dmabuf for texture\n",
                     __func__);
             return;
         }
@@ -1750,8 +1747,6 @@ static void qemu_spice_gl_update(DisplayChangeListener *dcl,
     SimpleSpiceDisplay *ssd = container_of(dcl, SimpleSpiceDisplay, dcl);
     EGLint fourcc = 0;
     bool render_cursor = false;
-    uint32_t texture;
-#endif
     bool y_0_top = false; /* FIXME */
     bool ret;
     uint32_t width, height, texture;

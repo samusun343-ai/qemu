@@ -33,7 +33,7 @@
 #define _COMM_PAGE_APPR_WRITE_ENABLE    (_COMM_PAGE_START_ADDRESS + 0x110)
 #define _COMM_PAGE_APRR_WRITE_DISABLE   (_COMM_PAGE_START_ADDRESS + 0x118)
 
-static __attribute__((__always_inline__)) bool jit_write_protect_supported(void)
+static inline __attribute__((__always_inline__)) bool jit_write_protect_supported(void)
 {
     /* Access shared kernel page at fixed memory location. */
     uint8_t aprr_support = *(volatile uint8_t *)_COMM_PAGE_APRR_SUPPORT;
@@ -41,7 +41,7 @@ static __attribute__((__always_inline__)) bool jit_write_protect_supported(void)
 }
 
 /* write protect enable = write disable */
-static __attribute__((__always_inline__)) void jit_write_protect(int enabled)
+static inline __attribute__((__always_inline__)) void jit_write_protect(int enabled)
 {
     /* Access shared kernel page at fixed memory location. */
     uint8_t aprr_support = *(volatile uint8_t *)_COMM_PAGE_APRR_SUPPORT;
@@ -72,12 +72,12 @@ static __attribute__((__always_inline__)) void jit_write_protect(int enabled)
 
 #else /* defined(__aarch64__) && defined(CONFIG_DARWIN) */
 
-static __attribute__((__always_inline__)) bool jit_write_protect_supported(void)
+static inline __attribute__((__always_inline__)) bool jit_write_protect_supported(void)
 {
     return false;
 }
 
-static __attribute__((__always_inline__)) void jit_write_protect(int enabled)
+static inline __attribute__((__always_inline__)) void jit_write_protect(int enabled)
 {
 }
 

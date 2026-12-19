@@ -494,7 +494,7 @@ _meson_option_parse() {
     --disable-seccomp) printf "%s" -Dseccomp=disabled ;;
     --enable-selinux) printf "%s" -Dselinux=enabled ;;
     --disable-selinux) printf "%s" -Dselinux=disabled ;;
-    --enable-shared-lib) printf "%s" -Dshared_lib=true ;;
+    --enable-shared-lib) printf "%s" '-Dshared_lib=true -Db_staticpic=true' ;;
     --disable-shared-lib) printf "%s" -Dshared_lib=false ;;
     --enable-slirp) printf "%s" -Dslirp=enabled ;;
     --disable-slirp) printf "%s" -Dslirp=disabled ;;

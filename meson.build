@@ -899,7 +899,9 @@ endif
 if not ucontext.found() and get_option('ucontext').enabled()
   libucontext_proj = subproject('libucontext',
                                 default_options: ['default_library=static',
-                                                  'freestanding=true'])
+                                                  'freestanding=true',
+                                                  'werror=false',
+                                                  'c_args=-Wno-error=cpp'])
   ucontext = libucontext_proj.get_variable('libucontext_dep')
 endif
 
@@ -977,6 +979,8 @@ if have_tcg
   elif get_option('tcg_threaded_interpreter')
     if cpu not in tcti_supported_cpus
       error('Unsupported CPU @0@ for TCTI, try --enable-tcg-interpreter'.format(cpu))
+    elif not fs.exists(meson.current_source_dir() / 'tcg' / (cpu + '-tcti'))
+      error('TCTI backend sources are not included in this tree')
     else
       warning('TCTI is extremely experimental and incomplete! Things might break!')
       tcg_arch = '@0@-tcti'.format(cpu)
@@ -4460,10 +4464,15 @@ foreach target : target_dirs
   endforeach
 
   if get_option('shared_lib')
+    if target.endswith('-softmmu')
+      # qemu_main/main live in the shared library so that the framework
+      # is self-contained; the executable is a thin launcher.
+      arch_srcs += files('system/main.c')
+    endif
     build_lib_args = {
       'target_type': 'shared_library',
       'install': true,
-      'dependencies': arch_deps,
+      'dependencies': arch_deps + [target_stubs],
       'link_depends': [block_syms, qemu_syms],
       'link_args': link_args,
       'gnu_symbol_visibility': 'default'
@@ -4488,7 +4497,7 @@ foreach target : target_dirs
     execs = [{
       'name': 'qemu-system-' + target_name,
       'win_subsystem': 'console',
-      'sources': [main_rs, files('system/main.c')],
+      'sources': get_option('shared_lib') ? [main_rs] : [main_rs, files('system/main.c')],
       'dependencies': [sdl, target_stubs, coref]
     }]
     if host_os == 'windows' and (sdl.found() or gtk.found())
