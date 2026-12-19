@@ -291,15 +291,19 @@ static bool pxp_read_guest(hwaddr buf, uint8_t *out, uint32_t len)
         MemoryRegionSection sec = memory_region_find(get_system_memory(),
                                                      buf + off,
                                                      len - off);
-        if (!sec.mr || !memory_region_is_ram(sec.mr) || sec.size == 0) {
+        if (!sec.mr || !memory_region_is_ram(sec.mr) ||
+            int128_is_zero(sec.size)) {
             return false;
         }
-        if (sec.size > len - off) {
-            sec.size = len - off;
+        uint32_t chunk = len - off;
+        if (int128_gt(sec.size, int128_make64(chunk))) {
+            sec.size = int128_make64(chunk);
+        } else {
+            chunk = int128_get64(sec.size);
         }
         uint8_t *host = memory_region_get_ram_ptr(sec.mr);
-        memcpy(out + off, host + sec.offset_within_region, sec.size);
-        off += sec.size;
+        memcpy(out + off, host + sec.offset_within_region, chunk);
+        off += chunk;
     }
     return true;
 }
@@ -312,7 +316,8 @@ static uint8_t *pxp_host_ptr(hwaddr pa, uint32_t len)
 {
     MemoryRegionSection sec = memory_region_find(get_system_memory(), pa,
                                                  len);
-    if (!sec.mr || !memory_region_is_ram(sec.mr) || sec.size < len) {
+    if (!sec.mr || !memory_region_is_ram(sec.mr) ||
+        int128_lt(sec.size, int128_make64(len))) {
         return NULL;
     }
     return memory_region_get_ram_ptr(sec.mr) + sec.offset_within_region;

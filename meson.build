@@ -30,9 +30,10 @@ fs = import('fs')
 host_os = host_machine.system()
 # iOS/visionOS cross files report system 'ios'/'visionos'; QEMU treats
 # them as darwin hosts, with CONFIG_IOS distinguishing them in C code.
-host_os_is_ios = host_os in ['ios', 'visionos'] or \
-                 host_machine.subsystem().startswith('ios') or \
-                 host_machine.subsystem().startswith('visionos')
+# Note: host_machine.subsystem() errors out when the cross file does not
+# define a subsystem (UTM's iOS cross file only sets system = 'ios'), so
+# iOS detection must rely on the system name alone.
+host_os_is_ios = host_os in ['ios', 'visionos']
 if host_os in ['ios', 'visionos']
   host_os = 'darwin'
 endif
