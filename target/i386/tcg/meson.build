@@ -34,6 +34,8 @@ if get_option('tcg_threaded_interpreter') or \
                               depend_files: [tcti_memory, files(
                                 meson.project_source_root() / 'tests' / 'tcg' /
                                 'x86_64' / 'system' / 'rcg-test.h')],
+                              env: {'TCTI_SYMBOL_PREFIX':
+                                    host_os in ['darwin', 'ios', 'visionos'] ? '_' : ''},
                               command: [python, '@INPUT@', '--gadgets',
                                         '@OUTDIR@'])
   i386_ss.add(when: ['CONFIG_TCG', 'TARGET_X86_64'], if_true: rcg_gadgets)

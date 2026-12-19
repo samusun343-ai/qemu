@@ -52,6 +52,8 @@ if get_option('tcg_threaded_interpreter') or get_option('tcg_hybrid') != 'disabl
                                output: tcti_outputs,
                                input: tcti_gadget_gen,
                                depend_files: tcti_memory,
+                               env: {'TCTI_SYMBOL_PREFIX':
+                                     host_os in ['darwin', 'ios', 'visionos'] ? '_' : ''},
                                command: [python, '@INPUT@', '@OUTDIR@'])
   tcg_ss.add(declare_dependency(sources: tcti_gadgets))
 endif

@@ -14,7 +14,7 @@ import re
 # tree.
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from tcti_memory import (C_CALL_EPILOGUE, C_CALL_PROLOGUE,  # noqa: E402
+from tcti_memory import (C_CALL_EPILOGUE, C_CALL_PROLOGUE, SYMBOL_PREFIX,  # noqa: E402
                          QEMU_TLB_FAST_MMU_INDICES, create_tlb_fastpath,
                          tlb_operands, load as guest_load,
                          store as guest_store)
@@ -1435,7 +1435,7 @@ def ldst_i128(is_ld, align, mmu_idx, ordered):
             "mov   x1, x27",
             "ldr   x2, [x28], #8",
             "mov   x3, x28",
-            "bl _helper_ld16_mmu",
+            f"bl {SYMBOL_PREFIX}helper_ld16_mmu",
             *C_CALL_EPILOGUE,
             *ld_barrier,
         ]
@@ -1448,7 +1448,7 @@ def ldst_i128(is_ld, align, mmu_idx, ordered):
             "ldr   x4, [x28], #8",
             "mov   x5, x28",
             *st_barrier,
-            "bl _helper_st16_mmu",
+            f"bl {SYMBOL_PREFIX}helper_st16_mmu",
             *C_CALL_EPILOGUE,
         ]
     variant = "i128_ord" if ordered else "i128"

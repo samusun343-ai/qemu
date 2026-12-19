@@ -15,6 +15,7 @@ the call stack in x15, the stream pointer in x28, and x24, x26 and x27 free
 for the templates to use (TMP).
 """
 
+import os
 import re
 
 # The MMU indices TCTI makes TLB fast-path gadgets for. Each such gadget
@@ -28,6 +29,11 @@ import re
 # everything generated code uses. This must match TCTI_TLB_FAST_MMU_INDICES in
 # tcti-gadget-defs.h.
 QEMU_TLB_FAST_MMU_INDICES = range(6)
+
+# The prefix C symbols carry in assembly: "_" on Mach-O (Darwin/iOS),
+# nothing on ELF. Meson sets this from the host OS; the default keeps
+# the historical Darwin behaviour for standalone runs.
+SYMBOL_PREFIX = os.environ.get("TCTI_SYMBOL_PREFIX", "_")
 
 # The registers the templates clobber, in the order the tmp parameters take
 # them. A fast path leaves the TLB addend in the second; a load's slow path
@@ -257,7 +263,7 @@ def load_slow_path(helper, oi, addr="Xn", ordered=None, miss_label="0",
             oi.format("x2"),
             f"mov   x3, {retaddr}",
 
-            f"bl _{helper}",
+            f"bl {SYMBOL_PREFIX}{helper}",
 
             # Move the value out of x0, which restore may reload.
             f"mov {out}, x0",
@@ -344,7 +350,7 @@ def store_slow_path(helper, oi, value, addr="Xn", ordered=None,
             f"mov   x4, {retaddr}",
             *(["dmb ishst"] if ordered else []),
 
-            f"bl _{helper}",
+            f"bl {SYMBOL_PREFIX}{helper}",
 
             # Restore our registers after our C call.
             *restore,

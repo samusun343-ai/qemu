@@ -1542,7 +1542,7 @@ class Body:
         come right before the call. called are the lines right after the
         call, and after the lines after the restore. """
         save, restore = self._save_live()
-        return [*save, f"mov x0, {self.env}", *args, f"bl _{helper}",
+        return [*save, f"mov x0, {self.env}", *args, f"bl {tcti_memory.SYMBOL_PREFIX}{helper}",
                 *called, *restore, *after]
 
     def load128(self, lo, hi, addr, aligned):
@@ -1901,7 +1901,7 @@ class Body:
                       f"mov x0, {A}",
                       f"mov x1, {B}",
                       f"ldr x2, [{env}, %[cc_src2]]",
-                      "bl _helper_cc_compute_all",
+                      f"bl {tcti_memory.SYMBOL_PREFIX}helper_cc_compute_all",
                       *restore,
                       f"mov {B}, x0",
                       f"{have}:",
@@ -2363,7 +2363,7 @@ def call_helper(g, slow, join, helper, args, store=(), keep=(),
     save, restore = g._save(keep)
     getpc = [f"str {g.h.retaddr}, [{g.h.getpc}]"] if raises else []
     g.cold += [f"{slow}:", *getpc, *store, *save, f"mov x0, {g.env}",
-               *args, f"bl _{helper}", *restore, f"b {join}b"]
+               *args, f"bl {tcti_memory.SYMBOL_PREFIX}{helper}", *restore, f"b {join}b"]
 
 
 def unusual_result(g, reg, lane, slow):
