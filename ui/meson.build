@@ -180,6 +180,16 @@ if spice.found()
     'spice-input.c',
     'spice-display.c'
   ))
+  if iosurface.found()
+    spice_core_ss.add(iosurface)
+  endif
+  if quartzcore.found()
+    spice_core_ss.add(quartzcore)
+  endif
+  if metal.found()
+    spice_core_ss.add(metal)
+    spice_core_ss.add(files('spice-display-metal.m'))
+  endif
   ui_modules += {'spice-core' : spice_core_ss}
 
   if gio.found()

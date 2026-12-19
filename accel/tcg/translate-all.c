@@ -23,6 +23,7 @@
 #include "disas/disas.h"
 #include "tcg/tcg.h"
 #include "exec/mmap-lock.h"
+#include "tcg/tcg-apple-jit.h"
 #include "tb-internal.h"
 #include "exec/tb-flush.h"
 #include "qemu/cacheinfo.h"
