@@ -28,6 +28,31 @@
 #include "trace.h"
 #include "disas/disas.h"
 #include "exec/cpu-interrupt.h"
+
+/*
+ * The state a TB is looked up by, which is asked for on every lookup --
+ * including helper_lookup_tb_ptr(), which generated code calls on every
+ * indirect jump.
+ *
+ * Common code can only reach it through the TCGCPUOps hook, and QEMU 10.1
+ * made that the only way: the call, and a struct returned through memory, on
+ * that path cost 6-9% on branchy guest code (an interpreter, gzip) under the
+ * native JIT. Where this file is compiled for one target that can supply the
+ * state inline, it does.
+ */
+#if defined(COMPILING_PER_TARGET) && defined(TARGET_I386)
+#include "tcg/tb-cpu-state.h"
+
+static inline TCGTBCPUState tb_cpu_state(CPUState *cpu)
+{
+    return x86_tb_cpu_state(cpu);
+}
+#else
+static inline TCGTBCPUState tb_cpu_state(CPUState *cpu)
+{
+    return cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+}
+#endif
 #include "exec/page-protection.h"
 #include "exec/mmap-lock.h"
 #include "exec/translation-block.h"
@@ -47,6 +72,7 @@
 #include "tb-context.h"
 #include "tb-internal.h"
 #include "internal-common.h"
+#include "tcg/lookup-key.h"
 #if !defined(CONFIG_USER_ONLY)
 #include "accel/tcg/iommu.h"
 #endif
@@ -214,6 +240,18 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
     return qht_lookup_custom(&tb_ctx.htable, &desc, h, tb_lookup_cmp);
 }
 
+/* The jump cache missed: look in the hash table, and cache what it finds. */
+static __attribute__((noinline)) TranslationBlock *
+tb_lookup_slow(CPUState *cpu, TCGTBCPUState s, uint32_t hash)
+{
+    TranslationBlock *tb = tb_htable_lookup(cpu, s);
+
+    if (tb) {
+        tb_jmp_cache_insert(cpu->tb_jmp_cache, hash, s.pc, tb);
+    }
+    return tb;
+}
+
 /**
  * tb_lookup:
  * @cpu: CPU that will execute the returned translation block
@@ -226,9 +264,15 @@ static TranslationBlock *tb_htable_lookup(CPUState *cpu, TCGTBCPUState s)
  * @cflags. Uses @cpu's tb_jmp_cache. Might cause an exception, so have a
  * longjmp destination ready.
  *
+ * Always inlined, with misses out of line: helper_lookup_tb_ptr() calls
+ * this on every indirect branch the guest takes, and as a call it passed
+ * @s through memory. TCTI's lookup gadgets copy its probe and its comparison:
+ * see tcg_lookup_key.
+ *
  * Returns: an existing translation block or NULL.
  */
-static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
+static inline QEMU_ALWAYS_INLINE
+TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
 {
     TranslationBlock *tb;
     CPUJumpCache *jc;
@@ -240,22 +284,21 @@ static inline TranslationBlock *tb_lookup(CPUState *cpu, TCGTBCPUState s)
     hash = tb_jmp_cache_hash_func(s.pc);
     jc = cpu->tb_jmp_cache;
 
-    tb = qatomic_read(&jc->array[hash].tb);
-    if (likely(tb &&
-               jc->array[hash].pc == s.pc &&
-               tb->cs_base == s.cs_base &&
-               tb->flags == s.flags &&
-               tb_cflags(tb) == s.cflags)) {
-        goto hit;
+    for (int way = 0; way < 2; way++) {
+        tb = qatomic_read(&jc->array[hash ^ way].tb);
+        if (likely(tb &&
+                   jc->array[hash ^ way].pc == s.pc &&
+                   tb->cs_base == s.cs_base &&
+                   tb->flags == s.flags &&
+                   tb_cflags(tb) == s.cflags)) {
+            goto hit;
+        }
     }
 
-    tb = tb_htable_lookup(cpu, s);
+    tb = tb_lookup_slow(cpu, s, hash);
     if (tb == NULL) {
         return NULL;
     }
-
-    jc->array[hash].pc = s.pc;
-    qatomic_set(&jc->array[hash].tb, tb);
 
 hit:
     /*
@@ -360,12 +403,43 @@ static bool check_for_breakpoints_slow(CPUState *cpu, vaddr pc,
     return false;
 }
 
+/* TCTI's lookup gadgets copy this test: see tcg_lookup_key. */
 static inline bool check_for_breakpoints(CPUState *cpu, vaddr pc,
                                          uint32_t *cflags)
 {
     return unlikely(!QTAILQ_EMPTY(&cpu->breakpoints)) &&
         check_for_breakpoints_slow(cpu, pc, cflags);
 }
+
+/*
+ * What helper_lookup_tb_ptr() does in its common case, as data, for a back
+ * end that does it itself (include/tcg/lookup-key.h). The target sets its
+ * part; the rest is here, beside what it describes.
+ */
+TCGLookupKey tcg_lookup_key = {
+    .cflags_ofs = offsetof(CPUState, tcg_cflags) - sizeof(CPUState),
+    .jc_ofs = offsetof(CPUState, tb_jmp_cache) - sizeof(CPUState),
+    .sstep_ofs = offsetof(CPUState, singlestep_flags) - sizeof(CPUState),
+    .bp_ofs = offsetof(CPUState, breakpoints.tqh_first) - sizeof(CPUState),
+    .io_ofs = offsetof(CPUState, neg.can_do_io) - sizeof(CPUState),
+    .one_insn_per_tb = &one_insn_per_tb,
+    .loglevel = &qemu_loglevel,
+    .log_mask = TB_LOOKUP_LOG_MASK,
+};
+
+/* The shape of the jump cache, and the hash, that the key's users assume. */
+QEMU_BUILD_BUG_ON(TB_JMP_CACHE_BITS != TCG_LOOKUP_JC_BITS);
+#ifdef CONFIG_SOFTMMU
+QEMU_BUILD_BUG_ON(TB_JMP_PAGE_BITS != TCG_LOOKUP_JC_BITS / 2);
+#endif
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array) != TCG_LOOKUP_JC_ARRAY_OFS);
+QEMU_BUILD_BUG_ON(sizeof(((CPUJumpCache *)0)->array[0]) != 16);
+QEMU_BUILD_BUG_ON(offsetof(CPUJumpCache, array[0].pc) !=
+                  TCG_LOOKUP_JC_ARRAY_OFS + 8);
+QEMU_BUILD_BUG_ON(sizeof_field(CPUState, tcg_cflags) != 4);
+QEMU_BUILD_BUG_ON(sizeof_field(CPUState, singlestep_flags) != 4);
+QEMU_BUILD_BUG_ON(SSTEP_ENABLE != 1);
+QEMU_BUILD_BUG_ON(sizeof_field(CPUState, neg.can_do_io) != 1);
 
 /**
  * helper_lookup_tb_ptr: quick check for next tb
@@ -389,7 +463,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
      */
     cpu->neg.can_do_io = true;
 
-    TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+    TCGTBCPUState s = tb_cpu_state(cpu);
     s.cflags = curr_cflags(cpu);
 
     if (check_for_breakpoints(cpu, s.pc, &s.cflags)) {
@@ -401,6 +475,7 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
         return tcg_code_gen_epilogue;
     }
 
+    /* The rest of TB_LOOKUP_LOG_MASK is curr_cflags()'s. */
     if (qemu_loglevel_mask(CPU_LOG_TB_CPU | CPU_LOG_EXEC)) {
         log_cpu_exec(s.pc, cpu, tb);
     }
@@ -561,7 +636,7 @@ void cpu_exec_step_atomic(CPUState *cpu)
         g_assert(!cpu->running);
         cpu->running = true;
 
-        TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+        TCGTBCPUState s = tb_cpu_state(cpu);
         s.cflags = curr_cflags(cpu);
 
         /* Execute in a serial context. */
@@ -947,7 +1022,14 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
         while (!cpu_handle_interrupt(cpu, &last_tb)) {
             TranslationBlock *tb;
-            TCGTBCPUState s = cpu->cc->tcg_ops->get_tb_cpu_state(cpu);
+            TCGTBCPUState s;
+
+#ifndef CONFIG_USER_ONLY
+            if (unlikely(tlb_notdirty_redo_n)) {
+                tlb_notdirty_redo(cpu);
+            }
+#endif
+            s = tb_cpu_state(cpu);
             s.cflags = cpu->cflags_next_tb;
 
             /*
@@ -969,9 +1051,6 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
 
             tb = tb_lookup(cpu, s);
             if (tb == NULL) {
-                CPUJumpCache *jc;
-                uint32_t h;
-
                 mmap_lock();
                 tb = tb_gen_code(cpu, s);
                 mmap_unlock();
@@ -980,10 +1059,8 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
                  * We add the TB in the virtual pc hash table
                  * for the fast lookup
                  */
-                h = tb_jmp_cache_hash_func(s.pc);
-                jc = cpu->tb_jmp_cache;
-                jc->array[h].pc = s.pc;
-                qatomic_set(&jc->array[h].tb, tb);
+                tb_jmp_cache_insert(cpu->tb_jmp_cache,
+                                    tb_jmp_cache_hash_func(s.pc), s.pc, tb);
             }
 
 #ifndef CONFIG_USER_ONLY
@@ -1047,6 +1124,12 @@ int cpu_exec(CPUState *cpu)
 
     ret = cpu_exec_setjmp(cpu, &sc);
 
+#ifndef CONFIG_USER_ONLY
+    /* This CPU may sleep now, and the others not. */
+    if (unlikely(tlb_notdirty_redo_n)) {
+        tlb_notdirty_redo(cpu);
+    }
+#endif
     cpu_exec_exit(cpu);
     return ret;
 }

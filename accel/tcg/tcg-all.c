@@ -28,6 +28,9 @@
 #include "exec/replay-core.h"
 #include "exec/icount.h"
 #include "tcg/startup.h"
+#include "tcg/hybrid.h"
+#include "tcg/rcg.h"
+#include "tcg/tcg.h"
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/accel.h"
@@ -54,6 +57,15 @@ struct TCGState {
     bool one_insn_per_tb;
     int splitwx_enabled;
     unsigned long tb_size;
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+    bool tcti;
+#endif
+#ifdef TCG_HAVE_TCTI
+    bool tcti_ordered;
+#endif
+#ifdef TCG_HAVE_RCG
+    bool rcg;
+#endif
 };
 typedef struct TCGState TCGState;
 
@@ -79,6 +91,9 @@ static void tcg_accel_instance_init(Object *obj)
     s->splitwx_enabled = -1;
 #else
     s->splitwx_enabled = 0;
+#endif
+#ifdef TCG_HAVE_TCTI
+    s->tcti_ordered = true;
 #endif
 }
 
@@ -165,7 +180,28 @@ static int tcg_init_machine(AccelState *as, MachineState *ms)
 
     page_init();
     tb_htable_init();
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+    /*
+     * Before tcg_init(), which sets up the backend and the code buffer for
+     * whichever is active. split-wx applies to native code only; under TCTI
+     * it is kept for the native backend's buffer, mapped at a switch.
+     */
+    tcg_hybrid_tcti = s->tcti;
+#endif
+#ifdef TCG_HAVE_TCTI
+    tcg_tcti_ordered = s->tcti_ordered;
+#endif
+#ifdef TCG_HAVE_RCG
+    tcg_rcg_enabled = s->rcg;
+#endif
     tcg_init(s->tb_size * MiB, s->splitwx_enabled, max_threads);
+
+    /*
+     * After tcg_init(), because the code buffer has to exist before anything
+     * can ask to shrink it; and here rather than inside TCG because the bottom
+     * half must be created on the main loop's thread, once.
+     */
+    tctish_flush_init();
 
 #if defined(CONFIG_SOFTMMU)
     /*
@@ -242,6 +278,48 @@ static void tcg_set_splitwx(Object *obj, bool value, Error **errp)
     s->splitwx_enabled = value;
 }
 
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+static bool tcg_get_tcti(Object *obj, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    return s->tcti;
+}
+
+static void tcg_set_tcti(Object *obj, bool value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    s->tcti = value;
+}
+#endif
+
+#ifdef TCG_HAVE_TCTI
+static bool tcg_get_tcti_ordered(Object *obj, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    return s->tcti_ordered;
+}
+
+static void tcg_set_tcti_ordered(Object *obj, bool value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    s->tcti_ordered = value;
+}
+#endif
+
+#ifdef TCG_HAVE_RCG
+static bool tcg_get_rcg(Object *obj, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    return s->rcg;
+}
+
+static void tcg_set_rcg(Object *obj, bool value, Error **errp)
+{
+    TCGState *s = TCG_STATE(obj);
+    s->rcg = value;
+}
+#endif
+
 static bool tcg_get_one_insn_per_tb(Object *obj, Error **errp)
 {
     TCGState *s = TCG_STATE(obj);
@@ -280,6 +358,28 @@ static void tcg_accel_class_init(ObjectClass *oc, const void *data)
         tcg_get_splitwx, tcg_set_splitwx);
     object_class_property_set_description(oc, "split-wx",
         "Map jit pages into separate RW and RX regions");
+
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+    object_class_property_add_bool(oc, "tcti", tcg_get_tcti, tcg_set_tcti);
+    object_class_property_set_description(oc, "tcti",
+        "Run translated code with TCTI, the threaded interpreter, rather "
+        "than as native code");
+#endif
+
+#ifdef TCG_HAVE_TCTI
+    object_class_property_add_bool(oc, "tcti-ordered",
+        tcg_get_tcti_ordered, tcg_set_tcti_ordered);
+    object_class_property_set_description(oc, "tcti-ordered",
+        "Under TCTI, order guest memory accesses with acquire loads and "
+        "release stores where the host has them, rather than with barriers");
+#endif
+
+#ifdef TCG_HAVE_RCG
+    object_class_property_add_bool(oc, "rcg", tcg_get_rcg, tcg_set_rcg);
+    object_class_property_set_description(oc, "rcg",
+        "Under TCTI, run each guest instruction that has a dedicated "
+        "gadget as that one gadget");
+#endif
 
     object_class_property_add_bool(oc, "one-insn-per-tb",
                                    tcg_get_one_insn_per_tb,

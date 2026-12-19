@@ -35,6 +35,10 @@
 #include "tb-hash.h"
 #include "tb-context.h"
 #include "internal-common.h"
+#include "qemu/main-loop.h"
+#include "qapi/error.h"
+#include "tcg/hybrid.h"
+#include "tcg/rcg.h"
 #ifdef CONFIG_USER_ONLY
 #include "user/page-protection.h"
 #define runstate_is_running()  true
@@ -407,9 +411,29 @@ static void page_unlock(PageDesc *pd)
     page_unlock__debug(pd);
 }
 
+/*
+ * Mark a page we have just locked as holding code, before translation reads
+ * it. From then on, a store into the page takes the slow path and its
+ * invalidation waits for our lock, so it sees the TB we are making. Marking
+ * the page only when its first TB is linked would leave a store between the
+ * read and the link on the fast path, and nothing would invalidate the TB.
+ *
+ * A page with a TB is already marked. One left marked by a translation that
+ * is then dropped is unmarked by its next store, as it holds no TB.
+ */
+static void tb_protect_page(PageDesc *pd, tb_page_addr_t paddr)
+{
+    if (!pd->first_tb) {
+        tlb_protect_code(paddr & TARGET_PAGE_MASK);
+    }
+}
+
 void tb_lock_page0(tb_page_addr_t paddr)
 {
-    page_lock(page_find_alloc(paddr >> TARGET_PAGE_BITS, true));
+    PageDesc *pd = page_find_alloc(paddr >> TARGET_PAGE_BITS, true);
+
+    page_lock(pd);
+    tb_protect_page(pd, paddr);
 }
 
 void tb_lock_page1(tb_page_addr_t paddr0, tb_page_addr_t paddr1)
@@ -427,11 +451,13 @@ void tb_lock_page1(tb_page_addr_t paddr0, tb_page_addr_t paddr1)
     if (pindex0 < pindex1) {
         /* Correct locking order, we may block. */
         page_lock(pd1);
+        tb_protect_page(pd1, paddr1);
         return;
     }
 
     /* Incorrect locking order, we cannot block lest we deadlock. */
     if (!page_trylock(pd1)) {
+        tb_protect_page(pd1, paddr1);
         return;
     }
 
@@ -443,6 +469,9 @@ void tb_lock_page1(tb_page_addr_t paddr0, tb_page_addr_t paddr1)
     page_unlock(pd0);
     page_lock(pd1);
     page_lock(pd0);
+    /* Unlocked, page0 may have lost its last TB, and its mark with it. */
+    tb_protect_page(pd1, paddr1);
+    tb_protect_page(pd0, paddr0);
     siglongjmp(tcg_ctx->jmp_trans, -3);
 }
 
@@ -694,27 +723,15 @@ static void tb_remove_all(void)
 }
 
 /*
- * Add the tb in the target page and protect it if necessary.
+ * Add the tb in the target page, which tb_lock_page0/1 have protected.
  * Called with @p->lock held.
  */
 static void tb_page_add(PageDesc *p, TranslationBlock *tb, unsigned int n)
 {
-    bool page_already_protected;
-
     assert_page_locked(p);
 
     tb->page_next[n] = p->first_tb;
-    page_already_protected = p->first_tb != 0;
     p->first_tb = (uintptr_t)tb | n;
-
-    /*
-     * If some code is already present, then the pages are already
-     * protected. So we handle the case where only the first TB is
-     * allocated in a physical page.
-     */
-    if (!page_already_protected) {
-        tlb_protect_code(tb->page_addr[n] & TARGET_PAGE_MASK);
-    }
 }
 
 static void tb_record(TranslationBlock *tb)
@@ -764,6 +781,310 @@ static void tb_remove(TranslationBlock *tb)
 }
 #endif /* CONFIG_USER_ONLY */
 
+#ifndef CONFIG_USER_ONLY
+/*
+ * Runs the flush a code-cache shrink needs, on a thread entitled to ask for one.
+ *
+ * A bottom half because scheduling one is the single thing QEMU lets an
+ * arbitrary thread do, and the caller is the app's own: a flush wants the
+ * main loop and the lock, and this is how it gets both.
+ */
+static QEMUBH *tctish_shrink_bh;
+
+/*
+ * Always flushes, where queue_tb_flush() skips the flush if another ran
+ * meanwhile. That other may have checked for a release just before this one
+ * was asked for, which would leave the release waiting for a later flush.
+ */
+static void tctish_shrink_work(CPUState *cpu, run_on_cpu_data data)
+{
+    tb_flush__exclusive_or_serial();
+}
+
+static void tctish_shrink_now(void *opaque)
+{
+    if (first_cpu != NULL && tcg_enabled()) {
+        async_safe_run_on_cpu(first_cpu, tctish_shrink_work, RUN_ON_CPU_NULL);
+    }
+}
+
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+/*
+ * Switching a hybrid between its backends, for the app and the monitor alike:
+ * asked for from any thread, run in safe work, and counted once settled.
+ *
+ * A bottom half for the same reason as the shrink's flush. Requests made
+ * before it runs come to one switch, to the backend asked for last.
+ */
+static QEMUBH *tctish_switch_bh;
+static bool tctish_switch_to_tcti;
+static size_t tctish_switches;
+
+/*
+ * Why the last preparation or switch failed; under its own lock. A GMutex,
+ * which is ready zeroed, because the app can call in as soon as it has opened
+ * the library, before anything here has been initialized.
+ */
+static GMutex tctish_backend_lock;
+static char *tctish_backend_error;
+
+static void tctish_backend_failed(Error *err)
+{
+    error_report_err(error_copy(err));
+
+    g_mutex_lock(&tctish_backend_lock);
+    g_free(tctish_backend_error);
+    tctish_backend_error = g_strdup(error_get_pretty(err));
+    g_mutex_unlock(&tctish_backend_lock);
+    error_free(err);
+}
+
+/*
+ * Whether TCG is far enough up to be asked about its buffers: the code buffer
+ * is partitioned, and with it every lock below has been initialized.
+ */
+static bool tctish_backend_running(Error **errp)
+{
+    if (tctish_code_cache_total() == 0) {
+        error_setg(errp, "TCG isn't running yet");
+        return false;
+    }
+    return true;
+}
+
+/*
+ * Counted last, and with release ordering, because the app watches the count
+ * and reads the backend, or the error, the moment it moves.
+ */
+static void tctish_switch_settled(void)
+{
+    qatomic_store_release(&tctish_switches, tctish_switches + 1);
+}
+
+static void tctish_switch_work(CPUState *cpu, run_on_cpu_data data)
+{
+    Error *err = NULL;
+
+    if (!tcg_hybrid_switch(data.host_int, &err)) {
+        tctish_backend_failed(err);
+    }
+    tctish_switch_settled();
+}
+
+static void tctish_switch_now(void *opaque)
+{
+    bool tcti = qatomic_read(&tctish_switch_to_tcti);
+
+    if (first_cpu == NULL) {
+        Error *err = NULL;
+
+        error_setg(&err, "there is no vCPU to switch");
+        tctish_backend_failed(err);
+        tctish_switch_settled();
+        return;
+    }
+    async_safe_run_on_cpu(first_cpu, tctish_switch_work,
+                          RUN_ON_CPU_HOST_INT(tcti));
+}
+
+bool tctish_backend_is_tcti(void)
+{
+    return tcg_tcti_active();
+}
+
+int tctish_backend_prepare_native(void)
+{
+    Error *err = NULL;
+    int ret = 0;
+
+    if (tctish_backend_running(&err)) {
+        ret = tcg_region_hybrid_prepare(false, &err);
+    }
+    if (ret == 0) {
+        tctish_backend_failed(err);
+    }
+    return ret;
+}
+
+bool tctish_backend_native_ready(void)
+{
+    return tctish_backend_running(NULL) && tcg_region_hybrid_native_ready();
+}
+
+bool tctish_backend_release_native(void)
+{
+    Error *err = NULL;
+
+    if (!tctish_backend_running(&err) ||
+        !tcg_region_hybrid_release_native(&err)) {
+        tctish_backend_failed(err);
+        return false;
+    }
+    return true;
+}
+
+bool tctish_backend_switch(bool tcti)
+{
+    if (tctish_switch_bh == NULL) {
+        return false;
+    }
+    qatomic_set(&tctish_switch_to_tcti, tcti);
+    qemu_bh_schedule(tctish_switch_bh);
+    return true;
+}
+
+size_t tctish_backend_switches(void)
+{
+    return qatomic_load_acquire(&tctish_switches);
+}
+
+char *tctish_backend_last_error(void)
+{
+    char *copy;
+
+    g_mutex_lock(&tctish_backend_lock);
+    copy = g_strdup(tctish_backend_error);
+    g_mutex_unlock(&tctish_backend_lock);
+    return copy;
+}
+#else
+/* One backend, so nothing to prepare and nowhere to switch to. */
+bool tctish_backend_is_tcti(void)
+{
+    return tcg_tcti_active();
+}
+
+int tctish_backend_prepare_native(void)
+{
+    return 0;
+}
+
+bool tctish_backend_native_ready(void)
+{
+    return !tcg_tcti_active();
+}
+
+/* TCTI has no native buffer to give back; native code's is in use. */
+bool tctish_backend_release_native(void)
+{
+    return tcg_tcti_active();
+}
+
+bool tctish_backend_switch(bool tcti)
+{
+    return false;
+}
+
+size_t tctish_backend_switches(void)
+{
+    return 0;
+}
+
+char *tctish_backend_last_error(void)
+{
+    return g_strdup("this QEMU has one TCG backend");
+}
+#endif
+
+#ifdef TCG_HAVE_RCG
+/*
+ * Turns RCG on or off, for the app and the monitor. The change is made in
+ * safe work, where no vCPU is translating, because a translation must see
+ * one setting from start to end; tcg_gen_rich_op() asserts it. Callers may
+ * be on any thread, so tctish_rcg_set() goes through a bottom half, as the
+ * shrink does. If several requests come before it runs, the last one wins.
+ */
+static QEMUBH *tctish_rcg_bh;
+static bool tctish_rcg_to;
+
+static void tctish_rcg_work(CPUState *cpu, run_on_cpu_data data)
+{
+    bool on = data.host_int;
+
+    if (tcg_rcg_enabled == on) {
+        return;
+    }
+    qatomic_set(&tcg_rcg_enabled, on);
+
+    /*
+     * Discard what was translated with the old setting. Native code never
+     * uses RCG, so only TCTI needs this. While the code cache is being
+     * released or waits to be prepared again, the release flushes instead.
+     */
+    if (tcg_tcti_active() && tctish_code_cache_may_run()) {
+        tb_flush__exclusive_or_serial();
+    }
+}
+
+static void tctish_rcg_now(void *opaque)
+{
+    bool on = qatomic_read(&tctish_rcg_to);
+
+    /* Without a vCPU nothing is translating, so it can change at once. */
+    if (first_cpu == NULL) {
+        qatomic_set(&tcg_rcg_enabled, on);
+        return;
+    }
+    async_safe_run_on_cpu(first_cpu, tctish_rcg_work, RUN_ON_CPU_HOST_INT(on));
+}
+
+bool tctish_rcg_set(bool on)
+{
+    if (tctish_rcg_bh == NULL) {
+        return false;
+    }
+    qatomic_set(&tctish_rcg_to, on);
+    qemu_bh_schedule(tctish_rcg_bh);
+    return true;
+}
+
+bool tctish_rcg_enabled(void)
+{
+    return qatomic_read(&tcg_rcg_enabled);
+}
+#else
+bool tctish_rcg_set(bool on)
+{
+    return false;
+}
+
+bool tctish_rcg_enabled(void)
+{
+    return false;
+}
+#endif
+
+/*
+ * Created at init, so a shrink -- or a switch -- never has to create one from
+ * the wrong thread.
+ */
+void tctish_flush_init(void)
+{
+    tctish_shrink_bh = qemu_bh_new(tctish_shrink_now, NULL);
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+    tctish_switch_bh = qemu_bh_new(tctish_switch_now, NULL);
+#endif
+#ifdef TCG_HAVE_RCG
+    tctish_rcg_bh = qemu_bh_new(tctish_rcg_now, NULL);
+#endif
+}
+
+void tctish_request_flush(void)
+{
+    if (tctish_shrink_bh != NULL) {
+        qemu_bh_schedule(tctish_shrink_bh);
+    }
+}
+#else
+void tctish_flush_init(void)
+{
+}
+
+void tctish_request_flush(void)
+{
+}
+#endif /* CONFIG_USER_ONLY */
+
 /*
  * Flush all the translation blocks.
  * Must be called from a context in which no cpus are running,
@@ -787,6 +1108,14 @@ void tb_flush__exclusive_or_serial(void)
     tb_remove_all();
 
     tcg_region_reset_all();
+
+    /*
+     * Nothing in the buffer is live at this instant -- every TB has just been
+     * discarded and every context has gone back to region zero -- which makes
+     * this the one safe moment to hand the tail of it back to the system.
+     */
+    tctish_release_unused();
+
     /* XXX: flush processor icache at this point if cache flush is expensive */
     qatomic_inc(&tb_ctx.tb_flush_count);
     qemu_plugin_flush_cb();
@@ -896,20 +1225,28 @@ static inline void tb_jmp_unlink(TranslationBlock *dest)
 static void tb_jmp_cache_inval_tb(TranslationBlock *tb)
 {
     CPUState *cpu;
+    uint32_t h;
 
+    /*
+     * A CF_PCREL TB may be cached under any virtual address, so its entries
+     * can't be found, and they needn't be: CF_INVALID is set by now, and
+     * tb_lookup() compares cflags exactly, so a stale entry never hits. The
+     * TB's memory is only reused after tb_flush(), which clears every jump
+     * cache. Clearing them all here instead swept every vCPU's whole cache
+     * for each TB invalidated, which dominated when a guest reused memory
+     * that had held code.
+     */
     if (tb_cflags(tb) & CF_PCREL) {
-        /* A TB may be at any virtual address */
-        CPU_FOREACH(cpu) {
-            tcg_flush_jmp_cache(cpu);
-        }
-    } else {
-        uint32_t h = tb_jmp_cache_hash_func(tb->pc);
+        return;
+    }
 
-        CPU_FOREACH(cpu) {
-            CPUJumpCache *jc = cpu->tb_jmp_cache;
+    h = tb_jmp_cache_hash_func(tb->pc);
+    CPU_FOREACH(cpu) {
+        CPUJumpCache *jc = cpu->tb_jmp_cache;
 
-            if (qatomic_read(&jc->array[h].tb) == tb) {
-                qatomic_set(&jc->array[h].tb, NULL);
+        for (int way = 0; way < 2; way++) {
+            if (qatomic_read(&jc->array[h ^ way].tb) == tb) {
+                qatomic_set(&jc->array[h ^ way].tb, NULL);
             }
         }
     }

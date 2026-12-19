@@ -11,6 +11,7 @@
  */
 
 #include "qemu/bitops.h"
+#include "tcg/tcg-inline-fp.h"
 
 /* Used for function call generation. */
 #define TCG_REG_CALL_STACK              TCG_REG_SP
@@ -522,6 +523,8 @@ typedef enum {
     /* Data-processing (1 source) instructions.  */
     Irr_sf_CLZ         = 0x5ac01000,
     Irr_sf_RBIT        = 0x5ac00000,
+    Irr_sf_CTZ         = 0x5ac01800, /* FEAT_CSSC */
+    Irr_sf_CNT         = 0x5ac01c00, /* FEAT_CSSC */
     Irr_sf_REV         = 0x5ac00000, /* + size << 10 */
 
     /* Data-processing (2 source) instructions.  */
@@ -640,6 +643,11 @@ typedef enum {
     Iqrr_e_NOT        = 0x2e205800,
     Iqrr_e_ABS        = 0x0e20b800,
     Iqrr_e_NEG        = 0x2e20b800,
+    Iqrr_e_CNT        = 0x0e205800,
+    Iqrr_e_ADDV       = 0x0e31b800,
+
+    /* FMOV from a general register, 32 bits (S) or with sf and ftype 64 (D). */
+    Ifmov_gv          = 0x1e270000,
 
     /* System instructions.  */
     NOP               = 0xd503201f,
@@ -1407,9 +1415,298 @@ static void tcg_out_call_int(TCGContext *s, const tcg_insn_unit *target)
     }
 }
 
+/*
+ * The inline float fast path (tcg/tcg-inline-fp.h). The NEON instructions
+ * are encoded here with the register fields zero; each emitter adds them.
+ * Setting bit 22 turns the single-precision forms into double ones.
+ */
+enum {
+    INLFP_FADD_V  = 0x4e20d400,
+    INLFP_FSUB_V  = 0x4ea0d400,
+    INLFP_FMUL_V  = 0x6e20dc00,
+    INLFP_FDIV_V  = 0x6e20fc00,
+    INLFP_FADD_S  = 0x1e202800,
+    INLFP_FSUB_S  = 0x1e203800,
+    INLFP_FMUL_S  = 0x1e200800,
+    INLFP_FDIV_S  = 0x1e201800,
+    INLFP_FMLA_V  = 0x4e20cc00,     /* d += n * m */
+    INLFP_FMADD_S = 0x1f000000,     /* d = a + n * m, a at bit 10 */
+    INLFP_FACGE   = 0x6e20ec00,     /* d = |n| >= |m| */
+    INLFP_FACGT   = 0x6ea0ec00,     /* d = |n| > |m| */
+    INLFP_FCMGT   = 0x6ea0e400,     /* d = n > m */
+    INLFP_FCMEQZ  = 0x4ea0d800,     /* d = n == 0 */
+    INLFP_DOUBLE  = 1 << 22,
+
+    INLFP_AND     = 0x4e201c00,
+    INLFP_ORR     = 0x4ea01c00,
+    INLFP_EOR     = 0x6e201c00,
+    INLFP_BIC     = 0x4e601c00,
+    INLFP_BSL     = 0x6e601c00,     /* d = d ? n : m, bitwise */
+    INLFP_UMINV   = 0x6eb1a800,     /* d.s = min of n's 32-bit lanes */
+    INLFP_FMOV_WS = 0x1e260000,
+    INLFP_DUP_4S  = 0x4e040c00,
+    INLFP_DUP_2D  = 0x4e080c00,
+    INLFP_INS_S0  = 0x6e040400,     /* d.s[0] = n.s[0] */
+    INLFP_INS_D0  = 0x6e080400,
+    INLFP_ONES    = 0x6f07e7e0,     /* movi d.2d, #-1 */
+    INLFP_LDR_Q   = 0x3dc00000,     /* imm12 scaled by 16 at bit 10 */
+    INLFP_STR_Q   = 0x3d800000,
+    INLFP_LDR_S   = 0xbd400000,
+    INLFP_LDR_D   = 0xfd400000,
+    INLFP_STR_S   = 0xbd000000,
+    INLFP_STR_D   = 0xfd000000,
+};
+
+/* The vector registers used, all call-clobbered, so free at a call. */
+enum {
+    INLFP_MIN = 16,     /* the smallest normal, in every lane */
+    INLFP_INF = 17,     /* infinity */
+    INLFP_ACC = 18,     /* all ones in a lane while it is fine */
+    INLFP_T0 = 19,
+    INLFP_T1 = 20,
+    INLFP_NEG_P = 21,   /* an FMA's sign masks: the product's... */
+    INLFP_NEG_C = 22,   /* ...and the addend's */
+    INLFP_MERGE = 6,    /* a scalar op's destination, v's lanes around it */
+};
+
+static void inlfp3(TCGContext *s, uint32_t insn, int d, int n, int m)
+{
+    tcg_out32(s, insn | m << 16 | n << 5 | d);
+}
+
+static void inlfp2(TCGContext *s, uint32_t insn, int d, int n)
+{
+    tcg_out32(s, insn | n << 5 | d);
+}
+
+/*
+ * acc &= "every lane of x is zero or a normal finite number", or for a
+ * result, "every lane is zero, or finite and larger in magnitude than the
+ * smallest normal": a result of the smallest normal may have rounded up
+ * from a tiny value, an underflow.
+ */
+static void inlfp_check_normal(TCGContext *s, uint32_t dbl, int x, bool result)
+{
+    inlfp3(s, (result ? INLFP_FACGT : INLFP_FACGE) | dbl, INLFP_T0, x,
+           INLFP_MIN);
+    inlfp3(s, INLFP_FACGT | dbl, INLFP_T1, INLFP_INF, x);
+    inlfp3(s, INLFP_AND, INLFP_T0, INLFP_T0, INLFP_T1);
+    inlfp2(s, INLFP_FCMEQZ | dbl, INLFP_T1, x);
+    inlfp3(s, INLFP_ORR, INLFP_T0, INLFP_T0, INLFP_T1);
+    inlfp3(s, INLFP_AND, INLFP_ACC, INLFP_ACC, INLFP_T0);
+}
+
+/* acc &= ~"r is zero where a is not (nor b, if given)": an underflow. */
+static void inlfp_check_underflow(TCGContext *s, uint32_t dbl, int r, int a, int b)
+{
+    inlfp2(s, INLFP_FCMEQZ | dbl, INLFP_T0, r);
+    inlfp2(s, INLFP_FCMEQZ | dbl, INLFP_T1, a);
+    inlfp3(s, INLFP_BIC, INLFP_T0, INLFP_T0, INLFP_T1);
+    if (b >= 0) {
+        inlfp2(s, INLFP_FCMEQZ | dbl, INLFP_T1, b);
+        inlfp3(s, INLFP_BIC, INLFP_T0, INLFP_T0, INLFP_T1);
+    }
+    inlfp3(s, INLFP_BIC, INLFP_ACC, INLFP_ACC, INLFP_T0);
+}
+
+/*
+ * A registered float helper (env in x0, then d, v, s in x1-x3, or for an
+ * FMA d, a, b, c in x1-x4 and its flags in w5, and w6): the operation on
+ * NEON, under the conditions in tcg/tcg-inline-fp.h, and the call itself
+ * whenever they fail.
+ */
+static void tcg_out_inline_fp(TCGContext *s, const TCGInlineFP *fp,
+                              const tcg_insn_unit *target)
+{
+    static const uint32_t vector_op[] = {
+        [TCG_INLINE_FP_ADD] = INLFP_FADD_V, [TCG_INLINE_FP_SUB] = INLFP_FSUB_V,
+        [TCG_INLINE_FP_MUL] = INLFP_FMUL_V, [TCG_INLINE_FP_DIV] = INLFP_FDIV_V,
+    };
+    static const uint32_t scalar_op[] = {
+        [TCG_INLINE_FP_ADD] = INLFP_FADD_S, [TCG_INLINE_FP_SUB] = INLFP_FSUB_S,
+        [TCG_INLINE_FP_MUL] = INLFP_FMUL_S, [TCG_INLINE_FP_DIV] = INLFP_FDIV_S,
+    };
+    uint32_t dbl = fp->esize == MO_64 ? INLFP_DOUBLE : 0;
+    bool minmax = fp->op == TCG_INLINE_FP_MIN || fp->op == TCG_INLINE_FP_MAX;
+    bool fma = fp->op == TCG_INLINE_FP_FMA;
+    bool scalar = fp->bytes == 0;
+    int chunks = fp->bytes == 32 ? 2 : 1;
+    tcg_insn_unit *to_slow[4], *to_done;
+    int n_slow = 0;
+
+    /*
+     * An FMA: negations of the product and of c, the same in every lane.
+     * Negating a factor gives the negated product exactly, so they become
+     * sign masks for a and c.
+     */
+    if (fma) {
+        TCGType t = dbl ? TCG_TYPE_I64 : TCG_TYPE_I32;
+        int max = dbl ? 63 : 31;
+
+        tcg_out_logicali(s, Ilogic_imm_ANDSI, TCG_TYPE_I32, TCG_REG_XZR,
+                         TCG_REG_X5, ~(uint32_t)(TCG_INLINE_FP_NEG_C |
+                                                 TCG_INLINE_FP_NEG_PRODUCT));
+        to_slow[n_slow++] = s->code_ptr;
+        tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, 0);
+        if (!scalar) {
+            tcg_out_cmp(s, TCG_TYPE_I32, TCG_COND_NE, TCG_REG_X6, 0, true);
+            to_slow[n_slow++] = s->code_ptr;
+            tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, 0);
+        }
+        QEMU_BUILD_BUG_ON(TCG_INLINE_FP_NEG_C != 1);
+        QEMU_BUILD_BUG_ON(TCG_INLINE_FP_NEG_PRODUCT != 2);
+        /* Bit 0 to the sign bit for c; bit 1 for the product. */
+        tcg_out_ubfm(s, t, TCG_REG_TMP1, TCG_REG_X5, -max & max, ~max & max);
+        tcg_out_ubfm(s, t, TCG_REG_TMP0, TCG_REG_X5, -(max - 1) & max,
+                     ~(max - 1) & max);
+        tcg_out_logicali(s, Ilogic_imm_ANDI, t, TCG_REG_TMP0, TCG_REG_TMP0,
+                         1ull << max);
+        inlfp2(s, dbl ? INLFP_DUP_2D : INLFP_DUP_4S, INLFP_NEG_P, TCG_REG_TMP0);
+        inlfp2(s, dbl ? INLFP_DUP_2D : INLFP_DUP_4S, INLFP_NEG_C, TCG_REG_TMP1);
+    }
+
+    /* Rounding to nearest, no flushing, inexact already raised. */
+    if (!minmax) {
+        tcg_out_ld(s, TCG_TYPE_I32, TCG_REG_TMP1, TCG_AREG0, fp->status_ofs);
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_TMP0, fp->status_mask);
+        tcg_out_insn(s, logic_shift, AND, TCG_TYPE_I32, TCG_REG_TMP1,
+                     TCG_REG_TMP1, TCG_REG_TMP0);
+        tcg_out_cmp(s, TCG_TYPE_I32, TCG_COND_NE, TCG_REG_TMP1,
+                    fp->status_want, true);
+        to_slow[n_slow++] = s->code_ptr;
+        tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, 0);
+    }
+
+    /* The smallest normal and infinity, for inlfp_check_normal(). */
+    if (dbl) {
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_TMP0, 0x0010000000000000ull);
+        inlfp2(s, INLFP_DUP_2D, INLFP_MIN, TCG_REG_TMP0);
+        tcg_out_movi(s, TCG_TYPE_I64, TCG_REG_TMP0, 0x7ff0000000000000ull);
+        inlfp2(s, INLFP_DUP_2D, INLFP_INF, TCG_REG_TMP0);
+    } else {
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_TMP0, 0x00800000);
+        inlfp2(s, INLFP_DUP_4S, INLFP_MIN, TCG_REG_TMP0);
+        tcg_out_movi(s, TCG_TYPE_I32, TCG_REG_TMP0, 0x7f800000);
+        inlfp2(s, INLFP_DUP_4S, INLFP_INF, TCG_REG_TMP0);
+    }
+    tcg_out32(s, INLFP_ONES | INLFP_ACC);
+
+    /*
+     * v0, v1 -> v2, and for a 256-bit op v3, v4 -> v5; an FMA's v0, v1, v2
+     * -> v3, and v4, v5, v6 -> v7.
+     */
+    for (int k = 0; k < chunks; k++) {
+        int a = (fma ? 4 : 3) * k, b = a + 1, r = a + 2;
+
+        if (fma) {
+            int c = a + 2;
+
+            r = a + 3;
+            if (scalar) {
+                uint32_t ldr = dbl ? INLFP_LDR_D : INLFP_LDR_S;
+                inlfp2(s, ldr, a, TCG_REG_X2);
+                inlfp2(s, ldr, b, TCG_REG_X3);
+                inlfp2(s, ldr, c, TCG_REG_X4);
+            } else {
+                inlfp2(s, INLFP_LDR_Q | k << 10, a, TCG_REG_X2);
+                inlfp2(s, INLFP_LDR_Q | k << 10, b, TCG_REG_X3);
+                inlfp2(s, INLFP_LDR_Q | k << 10, c, TCG_REG_X4);
+            }
+            inlfp3(s, INLFP_EOR, a, a, INLFP_NEG_P);
+            inlfp3(s, INLFP_EOR, c, c, INLFP_NEG_C);
+            if (scalar) {
+                tcg_out32(s, INLFP_FMADD_S | dbl | b << 16 | c << 10 |
+                             a << 5 | r);
+            } else {
+                inlfp3(s, INLFP_ORR, r, c, c);
+                inlfp3(s, INLFP_FMLA_V | dbl, r, a, b);
+            }
+            inlfp_check_normal(s, dbl, a, false);
+            inlfp_check_normal(s, dbl, b, false);
+            inlfp_check_normal(s, dbl, c, false);
+            inlfp_check_normal(s, dbl, r, true);
+            inlfp_check_underflow(s, dbl, r, a, b);
+            continue;
+        }
+
+        if (scalar) {
+            uint32_t ldr = dbl ? INLFP_LDR_D : INLFP_LDR_S;
+            inlfp2(s, ldr, a, TCG_REG_X2);
+            inlfp2(s, ldr, b, TCG_REG_X3);
+        } else {
+            inlfp2(s, INLFP_LDR_Q | k << 10, a, TCG_REG_X2);
+            inlfp2(s, INLFP_LDR_Q | k << 10, b, TCG_REG_X3);
+        }
+
+        if (minmax) {
+            /* x86's min is v < s ? v : s, max v > s ? v : s. */
+            if (fp->op == TCG_INLINE_FP_MIN) {
+                inlfp3(s, INLFP_FCMGT | dbl, r, b, a);
+            } else {
+                inlfp3(s, INLFP_FCMGT | dbl, r, a, b);
+            }
+            inlfp3(s, INLFP_BSL, r, a, b);
+        } else {
+            inlfp3(s, (scalar ? scalar_op : vector_op)[fp->op] | dbl, r, a, b);
+        }
+
+        /* A scalar load or op zeroes the lanes above, which pass. */
+        inlfp_check_normal(s, dbl, a, false);
+        inlfp_check_normal(s, dbl, b, false);
+        if (!minmax) {
+            inlfp_check_normal(s, dbl, r, true);
+        }
+        if (fp->op == TCG_INLINE_FP_MUL) {
+            inlfp_check_underflow(s, dbl, r, a, b);
+        } else if (fp->op == TCG_INLINE_FP_DIV) {
+            inlfp_check_underflow(s, dbl, r, a, -1);
+        }
+    }
+
+    /* Any lane of acc not all ones: take the helper. */
+    inlfp2(s, INLFP_UMINV, INLFP_T0, INLFP_ACC);
+    inlfp2(s, INLFP_FMOV_WS, TCG_REG_TMP0, INLFP_T0);
+    tcg_out_insn(s, addsub_imm, ADDSI, TCG_TYPE_I32, TCG_REG_XZR, TCG_REG_TMP0, 1);
+    to_slow[n_slow++] = s->code_ptr;
+    tcg_out_insn(s, bcond_imm, B_C, TCG_COND_NE, 0);
+
+    if (fma && scalar) {
+        /* Lane 0 alone: the rest of d is d's. */
+        inlfp2(s, dbl ? INLFP_STR_D : INLFP_STR_S, 3, TCG_REG_X1);
+    } else if (fma) {
+        for (int k = 0; k < chunks; k++) {
+            inlfp2(s, INLFP_STR_Q | k << 10, 4 * k + 3, TCG_REG_X1);
+        }
+    } else if (scalar) {
+        inlfp2(s, INLFP_LDR_Q, INLFP_MERGE, TCG_REG_X2);
+        inlfp2(s, dbl ? INLFP_INS_D0 : INLFP_INS_S0, INLFP_MERGE, 2);
+        inlfp2(s, INLFP_STR_Q, INLFP_MERGE, TCG_REG_X1);
+    } else {
+        for (int k = 0; k < chunks; k++) {
+            inlfp2(s, INLFP_STR_Q | k << 10, 3 * k + 2, TCG_REG_X1);
+        }
+    }
+    to_done = s->code_ptr;
+    tcg_out_insn(s, branch, B, 0);
+
+    for (int i = 0; i < n_slow; i++) {
+        if (!reloc_pc19(to_slow[i], tcg_splitwx_to_rx(s->code_ptr))) {
+            g_assert_not_reached();   /* a few dozen instructions back */
+        }
+    }
+    tcg_out_call_int(s, target);
+    reloc_pc26(to_done, tcg_splitwx_to_rx(s->code_ptr));
+}
+
 static void tcg_out_call(TCGContext *s, const tcg_insn_unit *target,
                          const TCGHelperInfo *info)
 {
+    const TCGInlineFP *fp = tcg_inline_fp(target);
+
+    if (fp) {
+        tcg_out_inline_fp(s, fp, target);
+        return;
+    }
     tcg_out_call_int(s, target);
 }
 
@@ -2187,24 +2484,28 @@ static const TCGOutOpBinary outop_andc = {
     .out_rrr = tgen_andc,
 };
 
-static void tgen_clz(TCGContext *s, TCGType type,
-                     TCGReg a0, TCGReg a1, TCGReg a2)
+/*
+ * a0 = a1 ? count(a1) : a2, where the count is CLZ, or with FEAT_CSSC may be
+ * CTZ. Both give the width for zero.
+ */
+static void tgen_count(TCGContext *s, TCGType type, AArch64Insn insn,
+                       TCGReg a0, TCGReg a1, TCGReg a2)
 {
     tcg_out_cmp(s, type, TCG_COND_NE, a1, 0, true);
-    tcg_out_insn(s, rr_sf, CLZ, type, TCG_REG_TMP0, a1);
+    tcg_out_insn_rr_sf(s, insn, type, TCG_REG_TMP0, a1);
     tcg_out_insn(s, csel, CSEL, type, a0, TCG_REG_TMP0, a2, TCG_COND_NE);
 }
 
-static void tgen_clzi(TCGContext *s, TCGType type,
-                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+static void tgen_counti(TCGContext *s, TCGType type, AArch64Insn insn,
+                        TCGReg a0, TCGReg a1, tcg_target_long a2)
 {
     if (a2 == (type == TCG_TYPE_I32 ? 32 : 64)) {
-        tcg_out_insn(s, rr_sf, CLZ, type, a0, a1);
+        tcg_out_insn_rr_sf(s, insn, type, a0, a1);
         return;
     }
 
     tcg_out_cmp(s, type, TCG_COND_NE, a1, 0, true);
-    tcg_out_insn(s, rr_sf, CLZ, type, a0, a1);
+    tcg_out_insn_rr_sf(s, insn, type, a0, a1);
 
     switch (a2) {
     case -1:
@@ -2220,19 +2521,54 @@ static void tgen_clzi(TCGContext *s, TCGType type,
     }
 }
 
+static void tgen_clz(TCGContext *s, TCGType type,
+                     TCGReg a0, TCGReg a1, TCGReg a2)
+{
+    tgen_count(s, type, Irr_sf_CLZ, a0, a1, a2);
+}
+
+static void tgen_clzi(TCGContext *s, TCGType type,
+                      TCGReg a0, TCGReg a1, tcg_target_long a2)
+{
+    tgen_counti(s, type, Irr_sf_CLZ, a0, a1, a2);
+}
+
 static const TCGOutOpBinary outop_clz = {
     .base.static_constraint = C_O1_I2(r, r, rAL),
     .out_rrr = tgen_clz,
     .out_rri = tgen_clzi,
 };
 
+static void tgen_ctpop(TCGContext *s, TCGType type, TCGReg a0, TCGReg a1)
+{
+    if (have_cssc) {
+        tcg_out_insn(s, rr_sf, CNT, type, a0, a1);
+        return;
+    }
+    /*
+     * FMOV zeroes the rest of the vector, so count the bytes of all 8 and
+     * add them: the sum fits the low byte, which UMOV extends.
+     */
+    tcg_out32(s, Ifmov_gv | (type == TCG_TYPE_I64 ? 0x80400000 : 0)
+              | a1 << 5 | (TCG_VEC_TMP0 & 0x1f));
+    tcg_out_insn(s, qrr_e, CNT, 0, 0, TCG_VEC_TMP0, TCG_VEC_TMP0);
+    tcg_out_insn(s, qrr_e, ADDV, 0, 0, TCG_VEC_TMP0, TCG_VEC_TMP0);
+    tcg_out_insn(s, simd_copy, UMOV, 0, a0, TCG_VEC_TMP0, 1, 0);
+}
+
 static const TCGOutOpUnary outop_ctpop = {
-    .base.static_constraint = C_NotImplemented,
+    .base.static_constraint = C_O1_I1(r, r),
+    .out_rr = tgen_ctpop,
 };
 
+/* ctz is one CTZ with FEAT_CSSC, else the clz of the bits reversed. */
 static void tgen_ctz(TCGContext *s, TCGType type,
                      TCGReg a0, TCGReg a1, TCGReg a2)
 {
+    if (have_cssc) {
+        tgen_count(s, type, Irr_sf_CTZ, a0, a1, a2);
+        return;
+    }
     tcg_out_insn(s, rr_sf, RBIT, type, TCG_REG_TMP0, a1);
     tgen_clz(s, type, a0, TCG_REG_TMP0, a2);
 }
@@ -2240,6 +2576,10 @@ static void tgen_ctz(TCGContext *s, TCGType type,
 static void tgen_ctzi(TCGContext *s, TCGType type,
                       TCGReg a0, TCGReg a1, tcg_target_long a2)
 {
+    if (have_cssc) {
+        tgen_counti(s, type, Irr_sf_CTZ, a0, a1, a2);
+        return;
+    }
     tcg_out_insn(s, rr_sf, RBIT, type, TCG_REG_TMP0, a1);
     tgen_clzi(s, type, a0, TCG_REG_TMP0, a2);
 }

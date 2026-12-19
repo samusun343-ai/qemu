@@ -13,6 +13,8 @@
 #include "exec/translation-block.h"
 #include "exec/mmap-lock.h"
 #include "accel/tcg/tb-cpu-state.h"
+#include "hw/core/cpu.h"
+#include "qemu/log.h"
 
 extern int64_t max_delay;
 extern int64_t max_advance;
@@ -66,11 +68,56 @@ void tlb_init(CPUState *cpu);
  */
 void tlb_destroy(CPUState *cpu);
 
+/*
+ * tlb_notdirty_redo - invalidate again what this thread's stores overlapped
+ * @cpu: the CPU whose thread this is
+ *
+ * For the main loop, before a TB is looked up, when tlb_notdirty_redo_n says
+ * that stores were made to pages with code since it last did: see
+ * notdirty_write().
+ */
+extern __thread unsigned tlb_notdirty_redo_n;
+void tlb_notdirty_redo(CPUState *cpu);
+
 bool tcg_exec_realizefn(CPUState *cpu, Error **errp);
 void tcg_exec_unrealizefn(CPUState *cpu);
 
-/* current cflags for hashing/comparison */
-uint32_t curr_cflags(CPUState *cpu);
+/*
+ * The log bits that make helper_lookup_tb_ptr() more than a lookup:
+ * curr_cflags()'s, below, and its own log_cpu_exec().
+ */
+#define TB_LOOKUP_LOG_MASK \
+    (CPU_LOG_TB_NOCHAIN | CPU_LOG_TB_CPU | CPU_LOG_EXEC)
+
+/*
+ * Current cflags for hashing/comparison. Inline, as helper_lookup_tb_ptr()
+ * asks on every indirect branch the guest takes, where the call alone was
+ * 3-4% of samples in CPython and in a configure script.
+ *
+ * TCTI's lookup gadgets copy these tests: see tcg_lookup_key, and keep
+ * TB_LOOKUP_LOG_MASK in step.
+ */
+static inline uint32_t curr_cflags(CPUState *cpu)
+{
+    uint32_t cflags = cpu->tcg_cflags;
+
+    /*
+     * Record gdb single-step.  We should be exiting the TB by raising
+     * EXCP_DEBUG, but to simplify other tests, disable chaining too.
+     *
+     * For singlestep and -d nochain, suppress goto_tb so that
+     * we can log -d cpu,exec after every TB.
+     */
+    if (unlikely(cpu_single_stepping(cpu))) {
+        cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR | CF_SINGLE_STEP | 1;
+    } else if (qatomic_read(&one_insn_per_tb)) {
+        cflags |= CF_NO_GOTO_TB | 1;
+    } else if (qemu_loglevel_mask(CPU_LOG_TB_NOCHAIN)) {
+        cflags |= CF_NO_GOTO_TB;
+    }
+
+    return cflags;
+}
 
 void tb_check_watchpoint(CPUState *cpu, uintptr_t retaddr);
 
@@ -134,6 +181,7 @@ void page_table_config_init(void);
 #endif
 
 #ifndef CONFIG_USER_ONLY
+bool cpu_io_allowed(CPUState *cpu, uintptr_t retaddr);
 G_NORETURN void cpu_io_recompile(CPUState *cpu, uintptr_t retaddr);
 #endif /* CONFIG_USER_ONLY */
 

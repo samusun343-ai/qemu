@@ -975,20 +975,43 @@ if have_tcg
     warning('configuration option on this architecture to use the native')
     warning('backend.')
   endif
+  tcg_hybrid = get_option('tcg_hybrid') != 'disabled'
+  if tcg_hybrid and (get_option('tcg_interpreter') or get_option('tcg_threaded_interpreter'))
+    error('-Dtcg_hybrid builds its own backends; drop --enable-tcg-interpreter and --enable-tcg-threaded-interpreter')
+  endif
+  # TCTI's sources are wanted by TCTI and by the hybrid, which includes them.
+  tcg_tcti = get_option('tcg_threaded_interpreter') or tcg_hybrid
   if get_option('tcg_interpreter')
     tcg_arch = 'tci'
-  elif get_option('tcg_threaded_interpreter')
+  elif tcg_tcti
     if cpu not in tcti_supported_cpus
       error('Unsupported CPU @0@ for TCTI, try --enable-tcg-interpreter'.format(cpu))
-    elif not fs.exists(meson.current_source_dir() / 'tcg' / (cpu + '-tcti'))
-      error('TCTI backend sources are not included in this tree')
-    else
-      warning('TCTI is extremely experimental and incomplete! Things might break!')
-      tcg_arch = '@0@-tcti'.format(cpu)
+    endif
+    tcg_arch = tcg_hybrid ? '@0@-hybrid'.format(cpu) : '@0@-tcti'.format(cpu)
+    # The gadgets fill tens of megabytes, but a thousand of them make 99%
+    # of dispatches: link those first, in order of use, to spare the
+    # instruction cache and TLB. A name the gadgets no longer have is
+    # skipped. Regenerated from a dispatch profile; see the file's history.
+    #
+    # Where those thousand start is pinned too: at a page boundary, as a
+    # dylib's first page after its header already puts them. Left to the
+    # linker, the start follows the size of whatever precedes __text, so
+    # an unrelated change moved the packed gadgets across cache lines and
+    # cost TCTI 3-4% on the Mac with no change to any of them.
+    if host_os in ['darwin', 'ios']
+      emulator_link_args += ['-Wl,-order_file,' +
+                             (meson.current_source_dir() / 'tcg' / '@0@-tcti'.format(cpu) /
+                              'gadget-order.txt'),
+                             '-Wl,-sectalign,__TEXT,__text,0x4000']
     endif
   endif
   add_project_arguments('-iquote', meson.current_source_dir() / 'tcg' / tcg_arch,
                         language: all_languages)
+  if tcg_hybrid
+    # For what TCTI's generated gadget files include from its directory.
+    add_project_arguments('-iquote', meson.current_source_dir() / 'tcg' / '@0@-tcti'.format(cpu),
+                          language: all_languages)
+  endif
 
   accelerators += 'CONFIG_TCG'
 endif
@@ -2546,7 +2569,12 @@ config_host_data.set('CONFIG_SOLARIS', host_os == 'sunos')
 if have_tcg
   config_host_data.set('CONFIG_TCG', 1)
   config_host_data.set('CONFIG_TCG_INTERPRETER', tcg_arch == 'tci')
-  config_host_data.set('CONFIG_TCG_THREADED_INTERPRETER', tcg_arch.endswith('tcti'))
+  # A hybrid configured for TCTI is TCTI to everything outside the backend.
+  config_host_data.set('CONFIG_TCG_THREADED_INTERPRETER',
+                       tcg_arch.endswith('-tcti') or get_option('tcg_hybrid') == 'tcti')
+  config_host_data.set('CONFIG_TCG_HYBRID', tcg_arch.endswith('-hybrid'))
+  # Both backends, the one to use chosen at startup: neither of the above.
+  config_host_data.set('CONFIG_TCG_HYBRID_RUNTIME', get_option('tcg_hybrid') == 'runtime')
 endif
 config_host_data.set('CONFIG_TPM', have_tpm)
 config_host_data.set('CONFIG_TSAN', get_option('tsan'))
@@ -4533,14 +4561,23 @@ foreach target : target_dirs
     endif
 
     if get_option('shared_lib')
-      exe_deps = [declare_dependency(link_with: lib)]
+      # coref: on Darwin, system/main.c runs the main loop under CFRunLoop,
+      # and the static path gets CoreFoundation through arch_deps.
+      exe_deps = [declare_dependency(link_with: lib), coref]
       exe_objs = []
     else
       exe_deps = arch_deps
       exe_objs = lib.extract_all_objects(recursive: true)
     endif
 
-    emulator = executable(exe_name, exe['sources'],
+    # genh, because 'sources' here is just system/main.c and the only thing
+    # tying this to the library is link_with -- which orders the link, not the
+    # compile. main.c reaches qapi/qapi-builtin-types.h through qom/object.h,
+    # so without this ninja is free to compile it before qapi is generated, and
+    # whether it does comes down to how the rest of the graph happens to
+    # schedule. The static path gets away with it for the same accidental
+    # reason.
+    emulator = executable(exe_name, exe['sources'] + genh,
                install: true,
                c_args: c_args,
                dependencies: exe_deps + exe['dependencies'],
@@ -4609,6 +4646,7 @@ if have_tools
   tools_link_args = enable_modules ? ['@block.syms'] : []
   if get_option('shared_lib')
     qemu_img_lib = shared_library('qemu-img', [files('qemu-img.c'), hxdep],
+             link_args: tools_link_args, link_depends: block_syms,
              dependencies: [authz, block, crypto, io, qom, qemuutil], install: true)
   endif
   qemu_img = executable('qemu-img', [files('qemu-img.c'), hxdep],
@@ -4932,7 +4970,11 @@ if config_all_accel.has_key('CONFIG_TCG')
   if get_option('tcg_interpreter')
     summary_info += {'TCG backend':   'TCI (TCG with bytecode interpreter, slow)'}
   elif get_option('tcg_threaded_interpreter')
-    summary_info += {'TCG backend':   'TCTI (TCG with threaded-dispatch bytecode interpreter, experimental and slow; but faster than TCI)'}
+    summary_info += {'TCG backend':   'TCTI (TCG with threaded-dispatch interpreter, for hosts without JIT)'}
+  elif get_option('tcg_hybrid') != 'disabled'
+    summary_info += {'TCG backend':   get_option('tcg_hybrid') == 'runtime' ?
+                       'hybrid of native (@0@) and TCTI, chosen at startup'.format(cpu) :
+                       'hybrid of native (@0@) and TCTI, using @1@'.format(cpu, get_option('tcg_hybrid'))}
   else
     summary_info += {'TCG backend':   'native (@0@)'.format(cpu)}
   endif

@@ -377,6 +377,9 @@ SRST
   Since 4.0, loadvm stopped accepting snapshot id as parameter.
 ERST
 
+
+
+
     {
         .name       = "delvm",
         .args_type  = "name:s",
@@ -393,6 +396,47 @@ SRST
   Since 4.0, delvm stopped deleting snapshots by snapshot id, accepting
   only *tag* as parameter.
 ERST
+
+#if defined(CONFIG_TCG_HYBRID_RUNTIME)
+    {
+        .name       = "tcg_switch",
+        .args_type  = "tcti:b",
+        .params     = "on|off",
+        .help       = "run translated code with TCTI (on) or as native code (off)",
+        .cmd        = hmp_tcg_switch,
+    },
+
+SRST
+``tcg_switch on|off``
+  In a QEMU built with both of TCG's AArch64 backends
+  (``--enable-tcg-hybrid=runtime``), switch the running VM between TCTI,
+  the threaded interpreter (``on``), and native code (``off``). Every
+  translation is discarded and made again by the other backend; the guest
+  carries on where it was.
+ERST
+#endif
+
+/* The condition for TCG_HAVE_RCG; see tcg/rcg.h. */
+#if defined(CONFIG_TCG_HYBRID_RUNTIME) || \
+    defined(CONFIG_TCG_THREADED_INTERPRETER)
+    {
+        .name       = "tcg_rcg",
+        .args_type  = "on:b",
+        .params     = "on|off",
+        .help       = "turn RCG on or off under TCTI",
+        .cmd        = hmp_tcg_rcg,
+    },
+
+SRST
+``tcg_rcg on|off``
+  Turn RCG on or off in a running VM, as ``-accel tcg,rcg=`` does at
+  startup. Under TCTI this discards all translated code; under native code
+  it applies from the next switch to TCTI. It exists only in a QEMU with
+  TCTI (``--enable-tcg-threaded-interpreter``, or
+  ``--enable-tcg-hybrid=runtime`` or ``tcti``), and affects only x86-64
+  guests.
+ERST
+#endif
 
     {
         .name       = "one-insn-per-tb",

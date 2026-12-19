@@ -59,21 +59,15 @@
 #include "tcg-internal.h"
 #include "tcg/perf.h"
 #include "tcg-has.h"
+#include "tcg/hybrid.h"
+#include "tcg/rcg.h"
+#include "exec/tb-flush.h"
+#include "qapi/error.h"
 #ifdef CONFIG_USER_ONLY
 #include "user/guest-base.h"
 #endif
 
-/* Forward declarations for functions declared in tcg-target.c.inc and
-   used here. */
-static void tcg_target_init(TCGContext *s);
-static void tcg_target_qemu_prologue(TCGContext *s);
-static bool patch_reloc(tcg_insn_unit *code_ptr, int type,
-                        intptr_t value, intptr_t addend);
-static void tcg_out_nop_fill(tcg_insn_unit *p, int count);
-
 typedef struct TCGLabelQemuLdst TCGLabelQemuLdst;
-static bool tcg_out_qemu_ld_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
-static bool tcg_out_qemu_st_slow_path(TCGContext *s, TCGLabelQemuLdst *l);
 
 /* The CIE and FDE header definitions will be common to all hosts.  */
 typedef struct {
@@ -115,43 +109,25 @@ static void tcg_register_jit_int(const void *buf, size_t size,
                                  size_t debug_frame_size)
     __attribute__((unused));
 
-/* Forward declarations for functions declared and used in tcg-target.c.inc. */
-static void tcg_out_tb_start(TCGContext *s);
-static void tcg_out_ld(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg1,
-                       intptr_t arg2);
-static bool tcg_out_mov(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg);
-static void tcg_out_movi(TCGContext *s, TCGType type,
-                         TCGReg ret, tcg_target_long arg);
-static void tcg_out_ext8s(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg);
-static void tcg_out_ext16s(TCGContext *s, TCGType type, TCGReg ret, TCGReg arg);
-static void tcg_out_ext8u(TCGContext *s, TCGReg ret, TCGReg arg);
-static void tcg_out_ext16u(TCGContext *s, TCGReg ret, TCGReg arg);
-static void tcg_out_ext32s(TCGContext *s, TCGReg ret, TCGReg arg);
-static void tcg_out_ext32u(TCGContext *s, TCGReg ret, TCGReg arg);
-static void tcg_out_exts_i32_i64(TCGContext *s, TCGReg ret, TCGReg arg);
-static void tcg_out_extu_i32_i64(TCGContext *s, TCGReg ret, TCGReg arg);
-static void tcg_out_extrl_i64_i32(TCGContext *s, TCGReg ret, TCGReg arg);
-static void tcg_out_addi_ptr(TCGContext *s, TCGReg, TCGReg, tcg_target_long);
-static bool tcg_out_xchg(TCGContext *s, TCGType type, TCGReg r1, TCGReg r2);
-static void tcg_out_exit_tb(TCGContext *s, uintptr_t arg);
-static void tcg_out_goto_tb(TCGContext *s, int which);
-static void tcg_out_goto_ptr(TCGContext *s, TCGReg dest);
-static void tcg_out_mb(TCGContext *s, unsigned bar);
-static void tcg_out_br(TCGContext *s, TCGLabel *l);
-static void tcg_out_set_carry(TCGContext *s);
-static void tcg_out_set_borrow(TCGContext *s);
-#if TCG_TARGET_MAYBE_vec
-static bool tcg_out_dup_vec(TCGContext *s, TCGType type, unsigned vece,
-                            TCGReg dst, TCGReg src);
-static bool tcg_out_dupm_vec(TCGContext *s, TCGType type, unsigned vece,
-                             TCGReg dst, TCGReg base, intptr_t offset);
-static void tcg_out_dupi_vec(TCGContext *s, TCGType type, unsigned vece,
-                             TCGReg dst, int64_t arg);
-static void tcg_out_vec_op(TCGContext *s, TCGOpcode opc,
-                           unsigned vecl, unsigned vece,
-                           const TCGArg args[TCG_MAX_OP_ARGS],
-                           const int const_args[TCG_MAX_OP_ARGS]);
-#else
+/*
+ * Forward declarations for functions declared in tcg-target.c.inc and used
+ * here, or declared and used there.
+ */
+#include "tcg-target-protos.h.inc"
+
+#ifdef TCG_HAVE_RCG
+/*
+ * Only TCTI defines these. The hybrid does not rename them, so tcg.c calls
+ * them directly.
+ */
+static void tcg_out_rich(TCGContext *s, const void *gadget,
+                         const uint64_t *words, unsigned nb_words);
+static void tcg_out_rich_br(TCGContext *s, const void *gadget,
+                            const uint64_t *words, unsigned nb_words,
+                            const void *jumps, TCGLabel *l);
+#endif
+
+#if !TCG_TARGET_MAYBE_vec
 static inline bool tcg_out_dup_vec(TCGContext *s, TCGType type, unsigned vece,
                                    TCGReg dst, TCGReg src)
 {
@@ -179,15 +155,6 @@ int tcg_can_emit_vec_op(TCGOpcode o, TCGType t, unsigned ve)
     return 0;
 }
 #endif
-static void tcg_out_st(TCGContext *s, TCGType type, TCGReg arg, TCGReg arg1,
-                       intptr_t arg2);
-static bool tcg_out_sti(TCGContext *s, TCGType type, TCGArg val,
-                        TCGReg base, intptr_t ofs);
-static void tcg_out_call(TCGContext *s, const tcg_insn_unit *target,
-                         const TCGHelperInfo *info);
-static TCGReg tcg_target_call_oarg_reg(TCGCallReturnKind kind, int slot);
-static bool tcg_target_const_match(int64_t val, int ct,
-                                   TCGType type, TCGCond cond, int vece);
 
 #ifndef CONFIG_USER_ONLY
 #define guest_base  ({ qemu_build_not_reached(); (uintptr_t)0; })
@@ -236,6 +203,19 @@ typedef struct {
 static TCGAtomAlign atom_and_align_for_opc(TCGContext *s, MemOp opc,
                                            MemOp host_atom, bool allow_two_ops)
     __attribute__((unused));
+
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+/* Set from -accel tcg,tcti= before tcg_init(), and by tcg_hybrid_switch(). */
+bool tcg_hybrid_tcti;
+#endif
+
+#ifdef TCG_HAVE_TCTI
+bool tcg_tcti_ordered = true;
+#endif
+
+#ifdef TCG_HAVE_RCG
+bool tcg_rcg_enabled;
+#endif
 
 TCGContext tcg_init_ctx;
 __thread TCGContext *tcg_ctx;
@@ -1098,7 +1078,16 @@ typedef struct TCGOutOpSubtract {
 
 #include "tcg-target.c.inc"
 
-#if !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_TCG_THREADED_INTERPRETER)
+/*
+ * How many registers the allocation order lists, and at most: a hybrid of
+ * two backends has one order for each.
+ */
+#ifndef TCG_TARGET_REG_ALLOC_ORDER_COUNT
+#define TCG_TARGET_REG_ALLOC_ORDER_COUNT  ARRAY_SIZE(tcg_target_reg_alloc_order)
+#define TCG_TARGET_REG_ALLOC_ORDER_MAX    ARRAY_SIZE(tcg_target_reg_alloc_order)
+#endif
+
+#ifndef CONFIG_TCG_INTERPRETER
 /* Validate CPUTLBDescFast placement. */
 QEMU_BUILD_BUG_ON((int)(offsetof(CPUNegativeOffsetState, tlb.f[0]) -
                         sizeof(CPUNegativeOffsetState))
@@ -1154,85 +1143,36 @@ static const TCGOutOpLoad outop_ld = {
  * This verifies that V is of type T, otherwise give a nice compiler error.
  * This prevents trivial mistakes within each arch/tcg-target.c.inc.
  */
-#define OUTOP(O, T, V)  [O] = _Generic(V, T: &V.base)
+#define OUTOP(O, T, V)  [O] = _Generic(V, T: &V.base),
+
+#include "tcg-target-outops.h.inc"
+
+/* Those defined above, the same for every backend. */
+#define TCG_GENERIC_OUTOPS                                              \
+    OUTOP(INDEX_op_ld, TCGOutOpLoad, outop_ld)                          \
+    [INDEX_op_goto_ptr] = &outop_goto_ptr,                              \
+    OUTOP(INDEX_op_ext_i32_i64, TCGOutOpUnary, outop_exts_i32_i64)      \
+    OUTOP(INDEX_op_extu_i32_i64, TCGOutOpUnary, outop_extu_i32_i64)     \
+    OUTOP(INDEX_op_extrl_i64_i32, TCGOutOpUnary, outop_extrl_i64_i32)
 
 /* Register allocation descriptions for every TCGOpcode. */
-static const TCGOutOp * const all_outop[NB_OPS] = {
-    OUTOP(INDEX_op_add, TCGOutOpBinary, outop_add),
-    OUTOP(INDEX_op_addci, TCGOutOpAddSubCarry, outop_addci),
-    OUTOP(INDEX_op_addcio, TCGOutOpBinary, outop_addcio),
-    OUTOP(INDEX_op_addco, TCGOutOpBinary, outop_addco),
-    /* addc1o is implemented with set_carry + addcio */
-    OUTOP(INDEX_op_addc1o, TCGOutOpBinary, outop_addcio),
-    OUTOP(INDEX_op_and, TCGOutOpBinary, outop_and),
-    OUTOP(INDEX_op_andc, TCGOutOpBinary, outop_andc),
-    OUTOP(INDEX_op_brcond, TCGOutOpBrcond, outop_brcond),
-    OUTOP(INDEX_op_bswap16, TCGOutOpBswap, outop_bswap16),
-    OUTOP(INDEX_op_bswap32, TCGOutOpBswap, outop_bswap32),
-    OUTOP(INDEX_op_clz, TCGOutOpBinary, outop_clz),
-    OUTOP(INDEX_op_ctpop, TCGOutOpUnary, outop_ctpop),
-    OUTOP(INDEX_op_ctz, TCGOutOpBinary, outop_ctz),
-    OUTOP(INDEX_op_deposit, TCGOutOpDeposit, outop_deposit),
-    OUTOP(INDEX_op_divs, TCGOutOpBinary, outop_divs),
-    OUTOP(INDEX_op_divu, TCGOutOpBinary, outop_divu),
-    OUTOP(INDEX_op_divs2, TCGOutOpDivRem, outop_divs2),
-    OUTOP(INDEX_op_divu2, TCGOutOpDivRem, outop_divu2),
-    OUTOP(INDEX_op_eqv, TCGOutOpBinary, outop_eqv),
-    OUTOP(INDEX_op_extract, TCGOutOpExtract, outop_extract),
-    OUTOP(INDEX_op_extract2, TCGOutOpExtract2, outop_extract2),
-    OUTOP(INDEX_op_ld8u, TCGOutOpLoad, outop_ld8u),
-    OUTOP(INDEX_op_ld8s, TCGOutOpLoad, outop_ld8s),
-    OUTOP(INDEX_op_ld16u, TCGOutOpLoad, outop_ld16u),
-    OUTOP(INDEX_op_ld16s, TCGOutOpLoad, outop_ld16s),
-    OUTOP(INDEX_op_ld, TCGOutOpLoad, outop_ld),
-    OUTOP(INDEX_op_movcond, TCGOutOpMovcond, outop_movcond),
-    OUTOP(INDEX_op_mul, TCGOutOpBinary, outop_mul),
-    OUTOP(INDEX_op_muls2, TCGOutOpMul2, outop_muls2),
-    OUTOP(INDEX_op_mulsh, TCGOutOpBinary, outop_mulsh),
-    OUTOP(INDEX_op_mulu2, TCGOutOpMul2, outop_mulu2),
-    OUTOP(INDEX_op_muluh, TCGOutOpBinary, outop_muluh),
-    OUTOP(INDEX_op_nand, TCGOutOpBinary, outop_nand),
-    OUTOP(INDEX_op_neg, TCGOutOpUnary, outop_neg),
-    OUTOP(INDEX_op_negsetcond, TCGOutOpSetcond, outop_negsetcond),
-    OUTOP(INDEX_op_nor, TCGOutOpBinary, outop_nor),
-    OUTOP(INDEX_op_not, TCGOutOpUnary, outop_not),
-    OUTOP(INDEX_op_or, TCGOutOpBinary, outop_or),
-    OUTOP(INDEX_op_orc, TCGOutOpBinary, outop_orc),
-    OUTOP(INDEX_op_qemu_ld, TCGOutOpQemuLdSt, outop_qemu_ld),
-    OUTOP(INDEX_op_qemu_ld2, TCGOutOpQemuLdSt2, outop_qemu_ld2),
-    OUTOP(INDEX_op_qemu_st, TCGOutOpQemuLdSt, outop_qemu_st),
-    OUTOP(INDEX_op_qemu_st2, TCGOutOpQemuLdSt2, outop_qemu_st2),
-    OUTOP(INDEX_op_rems, TCGOutOpBinary, outop_rems),
-    OUTOP(INDEX_op_remu, TCGOutOpBinary, outop_remu),
-    OUTOP(INDEX_op_rotl, TCGOutOpBinary, outop_rotl),
-    OUTOP(INDEX_op_rotr, TCGOutOpBinary, outop_rotr),
-    OUTOP(INDEX_op_sar, TCGOutOpBinary, outop_sar),
-    OUTOP(INDEX_op_setcond, TCGOutOpSetcond, outop_setcond),
-    OUTOP(INDEX_op_sextract, TCGOutOpExtract, outop_sextract),
-    OUTOP(INDEX_op_shl, TCGOutOpBinary, outop_shl),
-    OUTOP(INDEX_op_shr, TCGOutOpBinary, outop_shr),
-    OUTOP(INDEX_op_st, TCGOutOpStore, outop_st),
-    OUTOP(INDEX_op_st8, TCGOutOpStore, outop_st8),
-    OUTOP(INDEX_op_st16, TCGOutOpStore, outop_st16),
-    OUTOP(INDEX_op_sub, TCGOutOpSubtract, outop_sub),
-    OUTOP(INDEX_op_subbi, TCGOutOpAddSubCarry, outop_subbi),
-    OUTOP(INDEX_op_subbio, TCGOutOpAddSubCarry, outop_subbio),
-    OUTOP(INDEX_op_subbo, TCGOutOpAddSubCarry, outop_subbo),
-    /* subb1o is implemented with set_borrow + subbio */
-    OUTOP(INDEX_op_subb1o, TCGOutOpAddSubCarry, outop_subbio),
-    OUTOP(INDEX_op_xor, TCGOutOpBinary, outop_xor),
-
-    [INDEX_op_goto_ptr] = &outop_goto_ptr,
-
-    OUTOP(INDEX_op_bswap64, TCGOutOpUnary, outop_bswap64),
-    OUTOP(INDEX_op_ext_i32_i64, TCGOutOpUnary, outop_exts_i32_i64),
-    OUTOP(INDEX_op_extu_i32_i64, TCGOutOpUnary, outop_extu_i32_i64),
-    OUTOP(INDEX_op_extrl_i64_i32, TCGOutOpUnary, outop_extrl_i64_i32),
-    OUTOP(INDEX_op_extrh_i64_i32, TCGOutOpUnary, outop_extrh_i64_i32),
-    OUTOP(INDEX_op_ld32u, TCGOutOpLoad, outop_ld32u),
-    OUTOP(INDEX_op_ld32s, TCGOutOpLoad, outop_ld32s),
-    OUTOP(INDEX_op_st32, TCGOutOpStore, outop_st),
+#ifdef TCG_HYBRID_OUTOP_AA64
+/* A hybrid with both backends active by turns: a table for each. */
+static const TCGOutOp * const all_outop_aa64[NB_OPS] = {
+    TCG_TARGET_OUTOPS(TCG_HYBRID_OUTOP_AA64)
+    TCG_GENERIC_OUTOPS
 };
+static const TCGOutOp * const all_outop_tcti[NB_OPS] = {
+    TCG_TARGET_OUTOPS(TCG_HYBRID_OUTOP_TCTI)
+    TCG_GENERIC_OUTOPS
+};
+#define all_outop  (tcg_tcti_active() ? all_outop_tcti : all_outop_aa64)
+#else
+static const TCGOutOp * const all_outop[NB_OPS] = {
+    TCG_TARGET_OUTOPS(OUTOP)
+    TCG_GENERIC_OUTOPS
+};
+#endif
 
 #undef OUTOP
 
@@ -1257,12 +1197,70 @@ void tcg_register_thread(void)
 {
     tcg_ctx = &tcg_init_ctx;
 }
+
+void tcg_unregister_thread(void)
+{
+}
+
+void tcg_ctxs_lock(void)
+{
+}
+
+void tcg_ctxs_unlock(void)
+{
+}
 #else
+/*
+ * Taken to change tcg_ctxs[] or which of its contexts are in use, and by
+ * anything that rewrites every context from the initial one, so that a
+ * thread copying that context cannot see it half rewritten and then publish
+ * a copy the rewrite never visited.
+ */
+static QemuMutex tcg_ctxs_mutex;
+
+/*
+ * For the walks in tcg/region.c that hand every context a region, which must
+ * not miss one registered while they run.
+ */
+void tcg_ctxs_lock(void)
+{
+    qemu_mutex_lock(&tcg_ctxs_mutex);
+}
+
+void tcg_ctxs_unlock(void)
+{
+    qemu_mutex_unlock(&tcg_ctxs_mutex);
+}
+
+/*
+ * Which entries in tcg_ctxs[] belong to a vCPU thread that has exited.
+ *
+ * A vCPU can be unplugged and another plugged in its place any number of
+ * times, but tcg_ctxs[] has room for max_cpus contexts, which used to be one
+ * per thread ever started: the (max_cpus + 1)th aborted QEMU. A context
+ * outlives its thread as it is -- in tcg_ctxs[], kept up to date with the
+ * rest, its region still counted -- and the next thread to start takes it
+ * over, so there are never more contexts than vCPUs present at once.
+ */
+static bool *tcg_ctxs_unused;
+
 void tcg_register_thread(void)
 {
-    TCGContext *s = g_malloc(sizeof(*s));
+    TCGContext *s;
     unsigned int i, n;
 
+    tcg_ctxs_lock();
+
+    for (i = 0; i < tcg_cur_ctxs; i++) {
+        if (tcg_ctxs_unused[i]) {
+            tcg_ctxs_unused[i] = false;
+            tcg_ctx = tcg_ctxs[i];
+            tcg_ctxs_unlock();
+            return;
+        }
+    }
+
+    s = g_malloc(sizeof(*s));
     *s = tcg_init_ctx;
 
     /* Relink mem_base.  */
@@ -1274,16 +1272,35 @@ void tcg_register_thread(void)
         }
     }
 
-    /* Claim an entry in tcg_ctxs */
-    n = qatomic_fetch_inc(&tcg_cur_ctxs);
+    /*
+     * Claim an entry in tcg_ctxs, filled before it is counted: the walks
+     * over the array read the count without the lock, and would otherwise
+     * find NULL in the entry just claimed.
+     */
+    n = tcg_cur_ctxs;
     g_assert(n < tcg_max_ctxs);
     qatomic_set(&tcg_ctxs[n], s);
+    qatomic_store_release(&tcg_cur_ctxs, n + 1);
 
     if (n > 0) {
         tcg_region_thread_initial_alloc(s);
     }
 
+    tcg_ctxs_unlock();
     tcg_ctx = s;
+}
+
+void tcg_unregister_thread(void)
+{
+    tcg_ctxs_lock();
+    for (unsigned int i = 0; i < tcg_cur_ctxs; i++) {
+        if (tcg_ctxs[i] == tcg_ctx) {
+            tcg_ctxs_unused[i] = true;
+            break;
+        }
+    }
+    tcg_ctxs_unlock();
+    tcg_ctx = NULL;
 }
 #endif /* !CONFIG_USER_ONLY */
 
@@ -1755,15 +1772,34 @@ static void init_call_layout(TCGHelperInfo *info)
     }
 }
 
-static int indirect_reg_alloc_order[ARRAY_SIZE(tcg_target_reg_alloc_order)];
+static int indirect_reg_alloc_order[TCG_TARGET_REG_ALLOC_ORDER_MAX];
 static void process_constraint_sets(void);
 static TCGTemp *tcg_global_reg_new_internal(TCGContext *s, TCGType type,
                                             TCGReg reg, const char *name);
 
+/* Reverse the order of the saved registers, assuming they're all at
+   the start of tcg_target_reg_alloc_order.  */
+static void init_indirect_reg_alloc_order(void)
+{
+    int n, i;
+
+    for (n = 0; n < TCG_TARGET_REG_ALLOC_ORDER_COUNT; ++n) {
+        int r = tcg_target_reg_alloc_order[n];
+        if (tcg_regset_test_reg(tcg_target_call_clobber_regs, r)) {
+            break;
+        }
+    }
+    for (i = 0; i < n; ++i) {
+        indirect_reg_alloc_order[i] = tcg_target_reg_alloc_order[n - 1 - i];
+    }
+    for (; i < TCG_TARGET_REG_ALLOC_ORDER_COUNT; ++i) {
+        indirect_reg_alloc_order[i] = tcg_target_reg_alloc_order[i];
+    }
+}
+
 static void tcg_context_init(unsigned max_threads)
 {
     TCGContext *s = &tcg_init_ctx;
-    int n, i;
     TCGTemp *ts;
 
     memset(s, 0, sizeof(*s));
@@ -1778,21 +1814,7 @@ static void tcg_context_init(unsigned max_threads)
 
     tcg_target_init(s);
     process_constraint_sets();
-
-    /* Reverse the order of the saved registers, assuming they're all at
-       the start of tcg_target_reg_alloc_order.  */
-    for (n = 0; n < ARRAY_SIZE(tcg_target_reg_alloc_order); ++n) {
-        int r = tcg_target_reg_alloc_order[n];
-        if (tcg_regset_test_reg(tcg_target_call_clobber_regs, r)) {
-            break;
-        }
-    }
-    for (i = 0; i < n; ++i) {
-        indirect_reg_alloc_order[i] = tcg_target_reg_alloc_order[n - 1 - i];
-    }
-    for (; i < ARRAY_SIZE(tcg_target_reg_alloc_order); ++i) {
-        indirect_reg_alloc_order[i] = tcg_target_reg_alloc_order[i];
-    }
+    init_indirect_reg_alloc_order();
 
     tcg_ctx = s;
     /*
@@ -1808,6 +1830,8 @@ static void tcg_context_init(unsigned max_threads)
 #else
     tcg_max_ctxs = max_threads;
     tcg_ctxs = g_new0(TCGContext *, max_threads);
+    tcg_ctxs_unused = g_new0(bool, max_threads);
+    qemu_mutex_init(&tcg_ctxs_mutex);
 #endif
 
     tcg_debug_assert(!tcg_regset_test_reg(s->reserved_regs, TCG_AREG0));
@@ -1861,7 +1885,13 @@ void tcg_prologue_init(void)
     s->data_gen_ptr = NULL;
 
 #if !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_TCG_THREADED_INTERPRETER)
-    tcg_qemu_tb_exec = (tcg_prologue_fn *)tcg_splitwx_to_rx(s->code_ptr);
+    if (tcg_tcti_active()) {
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+        tcg_qemu_tb_exec = tcti_tcg_qemu_tb_exec;
+#endif
+    } else {
+        tcg_qemu_tb_exec = (tcg_prologue_fn *)tcg_splitwx_to_rx(s->code_ptr);
+    }
 #endif
 
     s->pool_labels = NULL;
@@ -1880,8 +1910,10 @@ void tcg_prologue_init(void)
     perf_report_prologue(s->code_gen_ptr, prologue_size);
 
 #if !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_TCG_THREADED_INTERPRETER)
-    flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
-                        (uintptr_t)s->code_buf, prologue_size);
+    if (!tcg_tcti_active()) {
+        flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
+                            (uintptr_t)s->code_buf, prologue_size);
+    }
 #endif
 
     if (qemu_loglevel_mask(CPU_LOG_TB_OUT_ASM)) {
@@ -1927,6 +1959,102 @@ void tcg_prologue_init(void)
 
     tcg_region_prologue_set(s);
 }
+
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+/*
+ * Switches a hybrid of two backends from one to the other, in a running VM,
+ * and returns whether it is now on the one asked for; if not, errp says why,
+ * and nothing has changed.
+ *
+ * Call from safe work, every vCPU stopped between TBs: everything the guest
+ * is lives in CPUArchState, guest RAM and the devices, none of which the
+ * backend touches, so a switch is everything the backend decided at startup,
+ * decided again for the other one, and every TB translated afresh.
+ */
+bool tcg_hybrid_switch(bool tcti, Error **errp)
+{
+    TCGContext *s = &tcg_init_ctx;
+    TCGContext *running = tcg_ctx;
+    TCGTemp *env = (void *)s + (uintptr_t)tcg_env;
+    size_t env_idx = env - s->temps;
+    size_t frame_idx;
+
+    if (tcti == tcg_hybrid_tcti) {
+        return true;
+    }
+
+    /*
+     * Not while the code cache is being handed back or waits to be prepared
+     * again: the machine may not run then, and neither buffer is settled.
+     */
+    if (!tctish_code_cache_may_run()) {
+        error_setg(errp, "the code cache is being released");
+        return false;
+    }
+
+    /*
+     * The buffer switched to, mapped first, so that failing to changes
+     * nothing. Normally the app has prepared it already, while the guest ran;
+     * if not, when blessing, this is where the debugger prepares it, with the
+     * vCPUs stopped for as long as that takes. Held until it is in use, so
+     * that nothing releases it in between.
+     */
+    tcg_region_hybrid_lock();
+    if (!tcg_region_hybrid_prepare__locked(tcti, errp)) {
+        tcg_region_hybrid_unlock();
+        return false;
+    }
+
+    /* Nothing either backend generated survives. */
+    tb_flush__exclusive_or_serial();
+
+    /*
+     * Until every context is rewritten: a vCPU plugged in meanwhile copies
+     * the initial context either before it changes or after the walk below.
+     */
+    tcg_ctxs_lock();
+    tcg_hybrid_tcti = tcti;
+
+    /*
+     * The backend's registers -- available, clobbered by calls, reserved --
+     * and, for TCTI, its frame. env stays the global it is, in the new
+     * backend's register.
+     */
+    tcg_target_init(s);
+    env->reg = TCG_AREG0;
+    tcg_regset_set_reg(s->reserved_regs, TCG_AREG0);
+    process_constraint_sets();
+    init_indirect_reg_alloc_order();
+
+    /*
+     * Its code buffer, and its prologue there, which for aarch64 also sets
+     * its frame. The prologue goes in through the initial context, as at
+     * startup.
+     */
+    tcg_region_hybrid_switch();
+    tcg_ctx = s;
+    tcg_prologue_init();
+    tcg_ctx = running;
+    tcg_region_hybrid_unlock();
+
+    /* Every vCPU's context began as a copy of the initial one; update each. */
+    frame_idx = s->frame_temp - s->temps;
+    for (unsigned int i = 0; i < tcg_cur_ctxs; i++) {
+        TCGContext *c = qatomic_read(&tcg_ctxs[i]);
+
+        c->reserved_regs = s->reserved_regs;
+        c->frame_start = s->frame_start;
+        c->frame_end = s->frame_end;
+        c->temps[env_idx].reg = env->reg;
+        c->temps[frame_idx].reg = s->frame_temp->reg;
+    }
+
+    /* And a region of the new buffer for each, after the prologue. */
+    tcg_region_reset_all__locked();
+    tcg_ctxs_unlock();
+    return true;
+}
+#endif
 
 void tcg_func_start(TCGContext *s)
 {
@@ -2001,6 +2129,17 @@ void tcg_set_frame(TCGContext *s, TCGReg reg, intptr_t start, intptr_t size)
 {
     s->frame_start = start;
     s->frame_end = start + size;
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+    /*
+     * Set again when a hybrid switches backends, after the guest's globals
+     * have been made: the global stays where it is, in its new register.
+     */
+    if (s->frame_temp) {
+        s->frame_temp->reg = reg;
+        tcg_regset_set_reg(s->reserved_regs, reg);
+        return;
+    }
+#endif
     s->frame_temp
         = tcg_global_reg_new_internal(s, TCG_TYPE_PTR, reg, "_frame");
 }
@@ -2363,6 +2502,12 @@ bool tcg_op_supported(TCGOpcode op, TCGType type, unsigned flags)
     case INDEX_op_qemu_st:
         tcg_debug_assert(type <= TCG_TYPE_REG);
         return true;
+
+#ifdef TCG_HAVE_RCG
+    case INDEX_op_rich:
+    case INDEX_op_rich_br:
+        return tcg_tcti_active();
+#endif
 
     case INDEX_op_qemu_ld2:
     case INDEX_op_qemu_st2:
@@ -2879,6 +3024,36 @@ void tcg_dump_ops(TCGContext *s, FILE *f, bool have_prefs)
                 const char *t = tcg_get_arg_str(s, buf, sizeof(buf), arg);
                 col += ne_fprintf(f, ",%s", t);
             }
+#ifdef TCG_HAVE_RCG
+        } else if (c == INDEX_op_rich || c == INDEX_op_rich_br) {
+            unsigned globals = TCGOP_RICH_FIRST(op);
+            unsigned nb = TCGOP_RICHO(op) + TCGOP_RICHI(op);
+            const uint64_t *words = (const uint64_t *)op->args[1];
+
+            /*
+             * The gadget and its words, its flags or label, then the
+             * globals it writes and, after "<-", those it reads. Its
+             * outputs have no register preferences, so nb_oargs is 0 to
+             * print none.
+             */
+            nb_oargs = nb_iargs = 0;
+            col += ne_fprintf(f, " %s %p", def->name, (void *)op->args[0]);
+            for (i = 0; i < op->args[2]; i++) {
+                col += ne_fprintf(f, "%s0x%" PRIx64, i ? " " : "{", words[i]);
+            }
+            col += ne_fprintf(f, "}");
+            if (c == INDEX_op_rich_br) {
+                col += ne_fprintf(f, ",$L%d", arg_label(op->args[4])->id);
+            } else {
+                col += ne_fprintf(f, ",$0x%" TCG_PRIlx, op->args[3]);
+            }
+            for (i = 0; i < nb; i++) {
+                col += ne_fprintf(f, "%s%s",
+                                  i == TCGOP_RICHO(op) ? " <- " : ",",
+                                  tcg_get_arg_str(s, buf, sizeof(buf),
+                                                  op->args[globals + i]));
+            }
+#endif
         } else {
             if (def->flags & TCG_OPF_INT) {
                 col += ne_fprintf(f, " %s_i%d ",
@@ -3210,6 +3385,9 @@ static TCGArgConstraint all_cts[ARRAY_SIZE(constraint_sets)][TCG_MAX_OP_ARGS];
 
 static void process_constraint_sets(void)
 {
+    /* The letters accumulate into all_cts; a hybrid's switch reads them again. */
+    memset(all_cts, 0, sizeof(all_cts));
+
     for (size_t c = 0; c < ARRAY_SIZE(constraint_sets); ++c) {
         const TCGConstraintSet *tdefs = &constraint_sets[c];
         TCGArgConstraint *args_ct = all_cts[c];
@@ -3466,6 +3644,11 @@ void tcg_op_remove(TCGContext *s, TCGOp *op)
     case INDEX_op_brcond:
         remove_label_use(op, 3);
         break;
+#ifdef TCG_HAVE_RCG
+    case INDEX_op_rich_br:
+        remove_label_use(op, 4);
+        break;
+#endif
     default:
         break;
     }
@@ -3564,6 +3747,11 @@ static void move_label_uses(TCGLabel *to, TCGLabel *from)
         case INDEX_op_brcond:
             op->args[3] = label_arg(to);
             break;
+#ifdef TCG_HAVE_RCG
+        case INDEX_op_rich_br:
+            op->args[4] = label_arg(to);
+            break;
+#endif
         default:
             g_assert_not_reached();
         }
@@ -3685,29 +3873,69 @@ static inline void la_reset_pref(TCGTemp *ts)
         = (ts->state == TS_DEAD ? 0 : tcg_target_available_regs[ts->type]);
 }
 
+/*
+ * The temps besides the globals that liveness must visit at a block end, a
+ * conditional branch or a call: the TEMP_TB temps, and the TEMP_EBB and
+ * TEMP_CONST temps that may be live, or dead with a register preference
+ * (from a mov), since the last block end.  Every other temp is already dead
+ * with no preference, as la_bb_end() would leave it, so these loops need not
+ * walk every temp in the TB, of which there are hundreds in a long one.
+ */
+typedef struct {
+    uint64_t ebb[TCG_MAX_TEMPS / 64];
+    uint64_t tb[TCG_MAX_TEMPS / 64];
+} LivenessSets;
+
+static inline void la_mark(LivenessSets *la, TCGTemp *ts)
+{
+    size_t i = temp_idx(ts);
+
+    la->ebb[i / 64] |= 1ull << (i % 64);
+}
+
+/* The first temp from i on, below nt, in either a or b; else nt.  */
+static inline int la_next(const uint64_t *a, const uint64_t *b, int i, int nt)
+{
+    for (int w = i / 64; w * 64 < nt; w++) {
+        uint64_t bits = a[w] | b[w];
+
+        if (w == i / 64) {
+            bits &= -1ull << (i % 64);
+        }
+        if (bits) {
+            return MIN(w * 64 + ctz64(bits), nt);
+        }
+    }
+    return nt;
+}
+
+#define LA_FOREACH(i, a, b, ng, nt) \
+    for (int i = la_next(a, b, ng, nt); i < (nt); i = la_next(a, b, i + 1, nt))
+
 /* liveness analysis: end of function: all temps are dead, and globals
    should be in memory. */
-static void la_func_end(TCGContext *s, int ng, int nt)
+static void la_func_end(TCGContext *s, LivenessSets *la, int ng, int nt)
 {
-    int i;
-
-    for (i = 0; i < ng; ++i) {
+    for (int i = 0; i < ng; ++i) {
         s->temps[i].state = TS_DEAD | TS_MEM;
         la_reset_pref(&s->temps[i]);
     }
-    for (i = ng; i < nt; ++i) {
+    LA_FOREACH(i, la->ebb, la->tb, ng, nt) {
         s->temps[i].state = TS_DEAD;
         la_reset_pref(&s->temps[i]);
     }
+    memset(la->ebb, 0, sizeof(la->ebb));
 }
 
 /* liveness analysis: end of basic block: all temps are dead, globals
    and local temps should be in memory. */
-static void la_bb_end(TCGContext *s, int ng, int nt)
+static void la_bb_end(TCGContext *s, LivenessSets *la, int ng, int nt)
 {
-    int i;
-
-    for (i = 0; i < nt; ++i) {
+    for (int i = 0; i < ng; ++i) {
+        s->temps[i].state = TS_DEAD | TS_MEM;
+        la_reset_pref(&s->temps[i]);
+    }
+    LA_FOREACH(i, la->ebb, la->tb, ng, nt) {
         TCGTemp *ts = &s->temps[i];
         int state;
 
@@ -3727,6 +3955,7 @@ static void la_bb_end(TCGContext *s, int ng, int nt)
         ts->state = state;
         la_reset_pref(ts);
     }
+    memset(la->ebb, 0, sizeof(la->ebb));
 }
 
 /* liveness analysis: sync globals back to memory.  */
@@ -3749,11 +3978,11 @@ static void la_global_sync(TCGContext *s, int ng)
  * explicitly live-across-conditional-branch, globals and local temps
  * should be synced.
  */
-static void la_bb_sync(TCGContext *s, int ng, int nt)
+static void la_bb_sync(TCGContext *s, LivenessSets *la, int ng, int nt)
 {
     la_global_sync(s, ng);
 
-    for (int i = ng; i < nt; ++i) {
+    LA_FOREACH(i, la->tb, la->tb, ng, nt) {
         TCGTemp *ts = &s->temps[i];
         int state;
 
@@ -3787,24 +4016,31 @@ static void la_global_kill(TCGContext *s, int ng)
 }
 
 /* liveness analysis: note live globals crossing calls.  */
-static void la_cross_call(TCGContext *s, int nt)
+static void la_cross_call_temp(TCGTemp *ts)
 {
-    TCGRegSet mask = ~tcg_target_call_clobber_regs;
-    int i;
+    if (!(ts->state & TS_DEAD)) {
+        TCGRegSet mask = ~tcg_target_call_clobber_regs;
+        TCGRegSet *pset = la_temp_pref(ts);
+        TCGRegSet set = *pset;
 
-    for (i = 0; i < nt; i++) {
-        TCGTemp *ts = &s->temps[i];
-        if (!(ts->state & TS_DEAD)) {
-            TCGRegSet *pset = la_temp_pref(ts);
-            TCGRegSet set = *pset;
-
-            set &= mask;
-            /* If the combination is not possible, restart.  */
-            if (set == 0) {
-                set = tcg_target_available_regs[ts->type] & mask;
-            }
-            *pset = set;
+        set &= mask;
+        /* If the combination is not possible, restart.  */
+        if (set == 0) {
+            set = tcg_target_available_regs[ts->type] & mask;
         }
+        *pset = set;
+    }
+}
+
+static void la_cross_call(TCGContext *s, LivenessSets *la, int nt)
+{
+    int ng = s->nb_globals;
+
+    for (int i = 0; i < ng; i++) {
+        la_cross_call_temp(&s->temps[i]);
+    }
+    LA_FOREACH(i, la->ebb, la->tb, ng, nt) {
+        la_cross_call_temp(&s->temps[i]);
     }
 }
 
@@ -3898,14 +4134,24 @@ liveness_pass_1(TCGContext *s)
     int nb_temps = s->nb_temps;
     TCGOp *op, *op_prev;
     TCGRegSet *prefs;
+    LivenessSets la = { };
 
     prefs = tcg_malloc(sizeof(TCGRegSet) * nb_temps);
     for (int i = 0; i < nb_temps; ++i) {
         s->temps[i].state_ptr = prefs + i;
     }
 
+    /* The first la_func_end() visits every temp.  */
+    for (int i = nb_globals; i < nb_temps; ++i) {
+        if (s->temps[i].kind == TEMP_TB) {
+            la.tb[i / 64] |= 1ull << (i % 64);
+        } else {
+            la_mark(&la, &s->temps[i]);
+        }
+    }
+
     /* ??? Should be redundant with the exit_tb that ends the TB.  */
-    la_func_end(s, nb_globals, nb_temps);
+    la_func_end(s, &la, nb_globals, nb_temps);
 
     s->carry_live = false;
     QTAILQ_FOREACH_REVERSE_SAFE(op, &s->ops, link, op_prev) {
@@ -3971,7 +4217,7 @@ liveness_pass_1(TCGContext *s)
                 }
 
                 /* For all live registers, remove call-clobbered prefs.  */
-                la_cross_call(s, nb_temps);
+                la_cross_call(s, &la, nb_temps);
 
                 /*
                  * Input arguments are live for preceding opcodes.
@@ -4003,6 +4249,7 @@ liveness_pass_1(TCGContext *s)
                             break;
                         }
                         ts->state &= ~TS_DEAD;
+                        la_mark(&la, ts);
                     }
                 }
 
@@ -4033,6 +4280,43 @@ liveness_pass_1(TCGContext *s)
         case INDEX_op_insn_start:
             assert_carry_dead(s);
             break;
+#ifdef TCG_HAVE_RCG
+        case INDEX_op_rich:
+        case INDEX_op_rich_br:
+            assert_carry_dead(s);
+            nb_oargs = TCGOP_RICHO(op);
+            nb_iargs = TCGOP_RICHI(op);
+
+            /*
+             * The gadget reads its inputs from memory and writes its
+             * outputs there whole, so an output's value before it is dead,
+             * unless it is an input too or the gadget needs it in memory.
+             * A gadget that may fault needs every global in memory, and
+             * rich_br needs what any conditional branch does, outputs
+             * included. Inputs that die here stay TS_DEAD, so earlier ops
+             * leave them in memory only, as tcg_reg_alloc_rich() frees no
+             * input.
+             */
+            for (int i = 0; i < nb_oargs; i++) {
+                ts = arg_temp(op->args[TCGOP_RICH_FIRST(op) + i]);
+                ts->state = TS_DEAD;
+                la_reset_pref(ts);
+            }
+            if (opc == INDEX_op_rich_br) {
+                la_bb_sync(s, &la, nb_globals, nb_temps);
+            } else if (op->args[3] & TCG_RICH_MAY_FAULT) {
+                la_global_sync(s, nb_globals);
+            }
+            for (int i = nb_oargs; i < nb_oargs + nb_iargs; i++) {
+                ts = arg_temp(op->args[TCGOP_RICH_FIRST(op) + i]);
+                if (ts->state == TS_DEAD) {
+                    la_reset_pref(ts);
+                }
+                ts->state |= TS_MEM;
+            }
+            la_cross_call(s, &la, nb_temps);
+            break;
+#endif
         case INDEX_op_discard:
             /* mark the temporary as dead */
             ts = arg_temp(op->args[0]);
@@ -4196,18 +4480,18 @@ liveness_pass_1(TCGContext *s)
             /* If end of basic block, update.  */
             if (def->flags & TCG_OPF_BB_EXIT) {
                 assert_carry_dead(s);
-                la_func_end(s, nb_globals, nb_temps);
+                la_func_end(s, &la, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_COND_BRANCH) {
                 assert_carry_dead(s);
-                la_bb_sync(s, nb_globals, nb_temps);
+                la_bb_sync(s, &la, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_BB_END) {
                 assert_carry_dead(s);
-                la_bb_end(s, nb_globals, nb_temps);
+                la_bb_end(s, &la, nb_globals, nb_temps);
             } else if (def->flags & TCG_OPF_SIDE_EFFECTS) {
                 assert_carry_dead(s);
                 la_global_sync(s, nb_globals);
                 if (def->flags & TCG_OPF_CALL_CLOBBER) {
-                    la_cross_call(s, nb_temps);
+                    la_cross_call(s, &la, nb_temps);
                 }
             }
 
@@ -4230,6 +4514,7 @@ liveness_pass_1(TCGContext *s)
                        all regs for the type.  */
                     *la_temp_pref(ts) = tcg_target_available_regs[ts->type];
                     ts->state &= ~TS_DEAD;
+                    la_mark(&la, ts);
                 }
             }
             if (def->flags & TCG_OPF_CARRY_IN) {
@@ -4243,8 +4528,9 @@ liveness_pass_1(TCGContext *s)
                    have proper constraints.  That said, special case
                    moves to propagate preferences backward.  */
                 if (IS_DEAD_ARG(1)) {
-                    *la_temp_pref(arg_temp(op->args[0]))
-                        = *la_temp_pref(arg_temp(op->args[1]));
+                    ts = arg_temp(op->args[0]);
+                    *la_temp_pref(ts) = *la_temp_pref(arg_temp(op->args[1]));
+                    la_mark(&la, ts);
                 }
                 break;
 
@@ -4324,6 +4610,18 @@ liveness_pass_2(TCGContext *s)
             nb_oargs = def->nb_oargs;
 
             /* Set flags similar to how calls require.  */
+#ifdef TCG_HAVE_RCG
+            if (opc == INDEX_op_rich) {
+                /*
+                 * As in liveness_pass_1: sync_globals before a gadget that
+                 * may fault, else nothing. Its globals are never indirect.
+                 */
+                call_flags = op->args[3] & TCG_RICH_MAY_FAULT
+                             ? TCG_CALL_NO_WRITE_GLOBALS
+                             : TCG_CALL_NO_READ_GLOBALS |
+                               TCG_CALL_NO_WRITE_GLOBALS;
+            } else
+#endif
             if (def->flags & TCG_OPF_COND_BRANCH) {
                 /* Like reading globals: sync_globals */
                 call_flags = TCG_CALL_NO_WRITE_GLOBALS;
@@ -4658,7 +4956,7 @@ static TCGReg tcg_reg_alloc(TCGContext *s, TCGRegSet required_regs,
                             TCGRegSet allocated_regs,
                             TCGRegSet preferred_regs, bool rev)
 {
-    int i, j, f, n = ARRAY_SIZE(tcg_target_reg_alloc_order);
+    int i, j, f, n = TCG_TARGET_REG_ALLOC_ORDER_COUNT;
     TCGRegSet reg_ct[2];
     const int *order;
 
@@ -4720,7 +5018,7 @@ static TCGReg tcg_reg_alloc_pair(TCGContext *s, TCGRegSet required_regs,
                                  TCGRegSet allocated_regs,
                                  TCGRegSet preferred_regs, bool rev)
 {
-    int i, j, k, fmin, n = ARRAY_SIZE(tcg_target_reg_alloc_order);
+    int i, j, k, fmin, n = TCG_TARGET_REG_ALLOC_ORDER_COUNT;
     TCGRegSet reg_ct[2];
     const int *order;
 
@@ -5537,7 +5835,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
     case INDEX_op_sub:
         {
-            const TCGOutOpSubtract *out = &outop_sub;
+            const TCGOutOpSubtract *out =
+                container_of(all_outop[INDEX_op_sub], TCGOutOpSubtract, base);
 
             /*
              * Constants should never appear in the second source operand.
@@ -5610,7 +5909,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
     case INDEX_op_deposit:
         {
-            const TCGOutOpDeposit *out = &outop_deposit;
+            const TCGOutOpDeposit *out =
+                container_of(all_outop[INDEX_op_deposit], TCGOutOpDeposit, base);
 
             if (const_args[2]) {
                 tcg_debug_assert(!const_args[1]);
@@ -5656,7 +5956,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
     case INDEX_op_extract2:
         {
-            const TCGOutOpExtract2 *out = &outop_extract2;
+            const TCGOutOpExtract2 *out =
+                container_of(all_outop[INDEX_op_extract2], TCGOutOpExtract2, base);
 
             tcg_debug_assert(!const_args[1]);
             tcg_debug_assert(!const_args[2]);
@@ -5736,7 +6037,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
     case INDEX_op_brcond:
         {
-            const TCGOutOpBrcond *out = &outop_brcond;
+            const TCGOutOpBrcond *out =
+                container_of(all_outop[INDEX_op_brcond], TCGOutOpBrcond, base);
             TCGCond cond = new_args[2];
             TCGLabel *label = arg_label(new_args[3]);
 
@@ -5751,7 +6053,8 @@ static void tcg_reg_alloc_op(TCGContext *s, const TCGOp *op)
 
     case INDEX_op_movcond:
         {
-            const TCGOutOpMovcond *out = &outop_movcond;
+            const TCGOutOpMovcond *out =
+                container_of(all_outop[INDEX_op_movcond], TCGOutOpMovcond, base);
             TCGCond cond = new_args[5];
 
             tcg_debug_assert(!const_args[1]);
@@ -5882,6 +6185,44 @@ static void load_arg_ref(TCGContext *s, unsigned arg_slot, TCGReg ref_base,
                    arg_slot_stk_ofs(arg_slot));
     }
 }
+
+#ifdef TCG_HAVE_RCG
+/*
+ * An RCG gadget is not a call, but clobbers the registers a helper call
+ * does. Liveness has put its inputs in memory, and its outputs leave their
+ * registers; an output still in one is synced first only if liveness kept
+ * its value, as before a gadget that may fault.
+ */
+static void tcg_reg_alloc_rich(TCGContext *s, TCGOp *op)
+{
+    TCGRegSet allocated_regs = s->reserved_regs;
+    int nb_oargs = TCGOP_RICHO(op), nb_iargs = TCGOP_RICHI(op);
+    int first = TCGOP_RICH_FIRST(op);
+
+    for (int i = 0; i < nb_oargs + nb_iargs; i++) {
+        temp_sync(s, arg_temp(op->args[first + i]), allocated_regs, 0,
+                  i < nb_oargs);
+    }
+    if (op->opc == INDEX_op_rich_br) {
+        tcg_reg_alloc_cbranch(s, allocated_regs);
+    } else if (op->args[3] & TCG_RICH_MAY_FAULT) {
+        sync_globals(s, allocated_regs);
+    }
+    for (int i = 0; i < TCG_TARGET_NB_REGS; i++) {
+        if (tcg_regset_test_reg(tcg_target_call_clobber_regs, i)) {
+            tcg_reg_free(s, i, allocated_regs);
+        }
+    }
+    if (op->opc == INDEX_op_rich_br) {
+        tcg_out_rich_br(s, (const void *)op->args[0],
+                        (const uint64_t *)op->args[1], op->args[2],
+                        (const void *)op->args[3], arg_label(op->args[4]));
+    } else {
+        tcg_out_rich(s, (const void *)op->args[0],
+                     (const uint64_t *)op->args[1], op->args[2]);
+    }
+}
+#endif
 
 static void tcg_reg_alloc_call(TCGContext *s, TCGOp *op)
 {
@@ -6692,6 +7033,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             break;
         case INDEX_op_insn_start:
             assert_carry_dead(s);
+#if defined(CONFIG_TCG_THREADED_INTERPRETER) || defined(CONFIG_TCG_HYBRID_RUNTIME)
+            if (tcg_tcti_active()) {
+                tcti_insn_start(s);
+            }
+#endif
             if (num_insns >= 0) {
                 size_t off = tcg_current_code_size(s);
                 s->gen_insn_end_off[num_insns] = off;
@@ -6715,6 +7061,13 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
             assert_carry_dead(s);
             tcg_reg_alloc_call(s, op);
             break;
+#ifdef TCG_HAVE_RCG
+        case INDEX_op_rich:
+        case INDEX_op_rich_br:
+            assert_carry_dead(s);
+            tcg_reg_alloc_rich(s, op);
+            break;
+#endif
         case INDEX_op_exit_tb:
             tcg_out_exit_tb(s, op->args[0]);
             break;
@@ -6770,9 +7123,11 @@ int tcg_gen_code(TCGContext *s, TranslationBlock *tb, uint64_t pc_start)
 
 #if !defined(CONFIG_TCG_INTERPRETER) && !defined(CONFIG_TCG_THREADED_INTERPRETER)
     /* flush instruction cache */
-    flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
-                        (uintptr_t)s->code_buf,
-                        tcg_ptr_byte_diff(s->code_ptr, s->code_buf));
+    if (!tcg_tcti_active()) {
+        flush_idcache_range((uintptr_t)tcg_splitwx_to_rx(s->code_buf),
+                            (uintptr_t)s->code_buf,
+                            tcg_ptr_byte_diff(s->code_ptr, s->code_buf));
+    }
 #endif
 
     return tcg_current_code_size(s);

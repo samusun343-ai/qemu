@@ -52,10 +52,14 @@ meson_options_help() {
   printf "%s\n" '  --enable-strict-rust-lints'
   printf "%s\n" '                           Enable stricter set of Rust warnings'
   printf "%s\n" '  --enable-strip           Strip targets on install'
+  printf "%s\n" '  --enable-tcg-hybrid=CHOICE'
+  printf "%s\n" '                           TCG with both the AArch64 backend and TCTI built'
+  printf "%s\n" '                           in, using the one given, or either (runtime)'
+  printf "%s\n" '                           [disabled] (choices: disabled/jit/runtime/tcti)'
   printf "%s\n" '  --enable-tcg-interpreter TCG with bytecode interpreter (slow)'
   printf "%s\n" '  --enable-tcg-threaded-interpreter'
-  printf "%s\n" '                           TCG with threaded-dispatch bytecode interpreter'
-  printf "%s\n" '                           (experimental and slow, but less slow than TCI)'
+  printf "%s\n" '                           TCG with threaded-dispatch interpreter, for'
+  printf "%s\n" '                           AArch64 hosts that cannot JIT'
   printf "%s\n" '  --enable-trace-backends=CHOICES'
   printf "%s\n" '                           Set available tracing backends [log] (choices:'
   printf "%s\n" '                           dtrace/ftrace/log/nop/simple/syslog/ust)'
@@ -522,6 +526,8 @@ _meson_option_parse() {
     --sysconfdir=*) quote_sh "-Dsysconfdir=$2" ;;
     --enable-tcg) printf "%s" -Dtcg=enabled ;;
     --disable-tcg) printf "%s" -Dtcg=disabled ;;
+    --disable-tcg-hybrid) printf "%s" -Dtcg_hybrid=disabled ;;
+    --enable-tcg-hybrid=*) quote_sh "-Dtcg_hybrid=$2" ;;
     --enable-tcg-interpreter) printf "%s" -Dtcg_interpreter=true ;;
     --disable-tcg-interpreter) printf "%s" -Dtcg_interpreter=false ;;
     --enable-tcg-threaded-interpreter) printf "%s" -Dtcg_threaded_interpreter=true ;;
@@ -543,6 +549,8 @@ _meson_option_parse() {
     --disable-ucontext) printf "%s" -Ducontext=disabled ;;
     --enable-ubsan) printf "%s" -Dubsan=true ;;
     --disable-ubsan) printf "%s" -Dubsan=false ;;
+    --enable-ucontext) printf "%s" -Ducontext=enabled ;;
+    --disable-ucontext) printf "%s" -Ducontext=disabled ;;
     --enable-usb-redir) printf "%s" -Dusb_redir=enabled ;;
     --disable-usb-redir) printf "%s" -Dusb_redir=disabled ;;
     --enable-valgrind) printf "%s" -Dvalgrind=enabled ;;

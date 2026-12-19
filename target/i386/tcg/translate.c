@@ -24,6 +24,7 @@
 #include "exec/translation-block.h"
 #include "tcg/tcg-op.h"
 #include "tcg/tcg-op-gvec.h"
+#include "tcg/tcg-inline-fp.h"
 #include "exec/translator.h"
 #include "exec/target_page.h"
 #include "fpu/softfloat.h"
@@ -34,6 +35,8 @@
 #include "decode-new.h"
 
 #include "exec/log.h"
+#include "tcg/lookup-key.h"
+#include "tb-cpu-state.h"
 
 #define HELPER_H "helper.h"
 #include "exec/helper-info.c.inc"
@@ -1317,6 +1320,7 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
     TCGLabel *last = gen_new_label();
     TCGLabel *loop = gen_new_label();
     TCGLabel *done = gen_new_label();
+    TCGLabel *reenter = NULL;
 
     target_ulong cx_mask = MAKE_64BIT_MASK(0, 8 << s->aflag);
     TCGv cx_next = tcg_temp_new();
@@ -1353,6 +1357,35 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
 
     /* Any iteration at all?  */
     tcg_gen_brcondi_tl(TCG_COND_TSTEQ, cpu_regs[R_ECX], cx_mask, done);
+
+    /*
+     * tctiSH: REP MOVS and REP STOS go to a helper that moves as much of a
+     * page as it can at a time, rather than an element per trip round the loop
+     * below; see string_helper.c. The loop stays for everything else, and for
+     * a backwards copy, which the helper hands back untouched.
+     *
+     * Only where the loop could run at all, for the same reasons; only in
+     * 64-bit code with a 64-bit address size, where no wraparound or segment
+     * limit applies and only FS and GS have a base; and not under plugins,
+     * which would not see the accesses the helper makes.
+     */
+    if (can_loop && !is_repz_nz && CODE64(s) && s->aflag == MO_64 &&
+        !s->base.plugin_enabled && (fn == gen_movs || fn == gen_stos)) {
+        TCGv_i32 next = tcg_temp_new_i32();
+
+        reenter = gen_new_label();
+        if (fn == gen_movs) {
+            int src_seg = s->override >= R_FS ? s->override : -1;
+            gen_helper_rep_movs(next, tcg_env, tcg_constant_i32(ot),
+                                tcg_constant_i32(s->mem_index),
+                                tcg_constant_i32(src_seg));
+        } else {
+            gen_helper_rep_stos(next, tcg_env, tcg_constant_i32(ot),
+                                tcg_constant_i32(s->mem_index));
+        }
+        tcg_gen_brcondi_i32(TCG_COND_EQ, next, REP_BULK_DONE, done);
+        tcg_gen_brcondi_i32(TCG_COND_EQ, next, REP_BULK_YIELD, reenter);
+    }
 
     /*
      * From now on we operate on the value of CX/ECX/RCX that will be written
@@ -1399,6 +1432,9 @@ static void do_gen_rep(DisasContext *s, MemOp ot, TCGv dshift,
      * but the last.  Set it here before giving the main loop a chance to
      * execute.  (For faults, seg_helper.c sets the flag as usual).
      */
+    if (reenter) {
+        gen_set_label(reenter);
+    }
     if (!had_rf) {
         gen_set_eflags(s, RF_MASK);
     }
@@ -2052,6 +2088,13 @@ static void gen_jmp_rel(DisasContext *s, MemOp ot, int diff, int tb_num)
     }
 
     if (use_goto_tb && translator_use_goto_tb(&s->base, new_pc)) {
+        /*
+         * RF is cleared at the end of the TB, as gen_eob() would, so that
+         * the next TB, chained or looked up, is the one without it.
+         */
+        if (s->flags & HF_RF_MASK) {
+            gen_reset_eflags(s, RF_MASK);
+        }
         /* jump to same page: we can use a direct jump */
         tcg_gen_goto_tb(tb_num);
         if (!(tb_cflags(s->base.tb) & CF_PCREL)) {
@@ -3344,7 +3387,50 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
     gen_illegal_opcode(s);
 }
 
+#include "rcg.c.inc"
 #include "decode-new.c.inc"
+
+/*
+ * The SSE float helpers a backend may inline (tcg/tcg-inline-fp.h): their
+ * fast path is the one in ops_sse_host.h, narrowed to what the backend can
+ * check cheaply: inputs that are zero or normal, and for arithmetic, results
+ * that are zero or larger in magnitude than the smallest normal.
+ */
+static void x86_register_inline_fp(void)
+{
+    static const struct {
+        const void *helper;
+        TCGInlineFPOp op;
+        MemOp esize;
+        unsigned bytes;
+    } fps[] = {
+#define X86_INLINE_FP(name, OP)                                         \
+        { helper_ ## name ## ps_xmm, OP, MO_32, 16 },                  \
+        { helper_ ## name ## ps_ymm, OP, MO_32, 32 },                  \
+        { helper_ ## name ## pd_xmm, OP, MO_64, 16 },                  \
+        { helper_ ## name ## pd_ymm, OP, MO_64, 32 },                  \
+        { helper_ ## name ## ss, OP, MO_32, 0 },                       \
+        { helper_ ## name ## sd, OP, MO_64, 0 }
+        X86_INLINE_FP(add, TCG_INLINE_FP_ADD),
+        X86_INLINE_FP(sub, TCG_INLINE_FP_SUB),
+        X86_INLINE_FP(mul, TCG_INLINE_FP_MUL),
+        X86_INLINE_FP(div, TCG_INLINE_FP_DIV),
+        X86_INLINE_FP(min, TCG_INLINE_FP_MIN),
+        X86_INLINE_FP(max, TCG_INLINE_FP_MAX),
+#undef X86_INLINE_FP
+        { helper_fma4ps_xmm, TCG_INLINE_FP_FMA, MO_32, 16 },
+        { helper_fma4ps_ymm, TCG_INLINE_FP_FMA, MO_32, 32 },
+        { helper_fma4pd_xmm, TCG_INLINE_FP_FMA, MO_64, 16 },
+        { helper_fma4pd_ymm, TCG_INLINE_FP_FMA, MO_64, 32 },
+        { helper_fma4ss, TCG_INLINE_FP_FMA, MO_32, 0 },
+        { helper_fma4sd, TCG_INLINE_FP_FMA, MO_64, 0 },
+    };
+
+    for (int i = 0; i < ARRAY_SIZE(fps); i++) {
+        tcg_register_inline_fp(fps[i].helper, fps[i].op, fps[i].esize,
+                               fps[i].bytes, offsetof(CPUX86State, sse_status));
+    }
+}
 
 void tcg_x86_init(void)
 {
@@ -3433,6 +3519,21 @@ void tcg_x86_init(void)
                                      offsetof(CPUX86State, bnd_regs[i].ub),
                                      bnd_regu_names[i]);
     }
+
+    x86_register_inline_fp();
+
+#ifdef TARGET_X86_64
+    /*
+     * x86_tb_cpu_state() in 64-bit code, for a back end's lookup. Without
+     * TARGET_X86_64 there is no 64-bit code, and a lookup would only ever
+     * find the mode wrong, so leave the key unset and the helper called.
+     */
+    tcg_lookup_key.flags_ofs = offsetof(CPUX86State, hflags);
+    tcg_lookup_key.extra_ofs = offsetof(CPUX86State, eflags);
+    tcg_lookup_key.extra_mask = X86_TB_EFLAGS_MASK;
+    tcg_lookup_key.mode = HF_CS64_MASK;
+    tcg_lookup_key.pc_ofs = offsetof(CPUX86State, eip);
+#endif
 }
 
 static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
@@ -3478,7 +3579,7 @@ static void i386_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cpu)
     dc->cpuid_7_1_eax_features = env->features[FEAT_7_1_EAX];
     dc->cpuid_xsave_features = env->features[FEAT_XSAVE];
     dc->jmp_opt = !((cflags & CF_NO_GOTO_TB) ||
-                    (flags & (HF_RF_MASK | HF_TF_MASK | HF_INHIBIT_IRQ_MASK)));
+                    (flags & (HF_TF_MASK | HF_INHIBIT_IRQ_MASK)));
 
     dc->T0 = tcg_temp_new();
     dc->T1 = tcg_temp_new();

@@ -305,6 +305,109 @@ void tcg_gen_mb(TCGBar mb_type)
     }
 }
 
+#ifdef TCG_HAVE_RCG
+/*
+ * Emits rich or rich_br; tcg_gen_rich_br() then puts the jumps gadget in
+ * place of the flags, and adds the label.
+ */
+static TCGOp *tcg_gen_rich_op(TCGOpcode opc, const void *gadget,
+                              const uint64_t *words, unsigned nb_words,
+                              unsigned flags, TCGTemp **outs, unsigned nb_outs,
+                              TCGTemp **ins, unsigned nb_ins)
+{
+    uint64_t *copy = tcg_malloc(nb_words * sizeof(uint64_t));
+    unsigned first = tcg_op_defs[opc].nb_cargs;
+    TCGOp *op;
+
+    g_assert(tcg_rcg_active());
+    memcpy(copy, words, nb_words * sizeof(uint64_t));
+    op = tcg_emit_op(opc, first + nb_outs + nb_ins);
+    op->args[0] = (uintptr_t)gadget;
+    op->args[1] = (uintptr_t)copy;
+    op->args[2] = nb_words;
+    op->args[3] = flags;
+    TCGOP_RICHO(op) = nb_outs;
+    TCGOP_RICHI(op) = nb_ins;
+    for (unsigned i = 0; i < nb_outs + nb_ins; i++) {
+        TCGTemp *ts = i < nb_outs ? outs[i] : ins[i - nb_outs];
+
+        /* Liveness handles neither temps nor indirect globals here. */
+        g_assert(ts->kind == TEMP_GLOBAL && !ts->indirect_reg);
+        op->args[first + i] = temp_arg(ts);
+    }
+    return op;
+}
+
+void tcg_gen_rich(const void *gadget, const uint64_t *words,
+                  unsigned nb_words, unsigned flags,
+                  TCGTemp **outs, unsigned nb_outs,
+                  TCGTemp **ins, unsigned nb_ins)
+{
+    tcg_gen_rich_op(INDEX_op_rich, gadget, words, nb_words, flags,
+                    outs, nb_outs, ins, nb_ins);
+}
+
+void tcg_gen_rich_br(const void *gadget, const uint64_t *words,
+                     unsigned nb_words, TCGLabel *l, const void *jumps,
+                     TCGTemp **outs, unsigned nb_outs,
+                     TCGTemp **ins, unsigned nb_ins)
+{
+    TCGOp *op = tcg_gen_rich_op(INDEX_op_rich_br, gadget, words, nb_words, 0,
+                                outs, nb_outs, ins, nb_ins);
+
+    op->args[3] = (uintptr_t)jumps;
+    op->args[4] = label_arg(l);
+    add_as_label_use(l, op);
+}
+
+const void *tcg_rich_gadget(TCGOp *op)
+{
+    if (op && op->opc == INDEX_op_rich) {
+        return (const void *)op->args[0];
+    }
+    return NULL;
+}
+
+void tcg_gen_rich_br_join(TCGOp *prev, const void *gadget,
+                          const uint64_t *words, unsigned nb_words,
+                          TCGLabel *l, const void *jumps,
+                          TCGTemp **outs, unsigned nb_outs,
+                          TCGTemp **ins, unsigned nb_ins)
+{
+    unsigned first = TCGOP_RICH_FIRST(prev);
+    unsigned prev_words = prev->args[2];
+    unsigned prev_outs = TCGOP_RICHO(prev), prev_ins = TCGOP_RICHI(prev);
+    uint64_t *all = tcg_malloc((prev_words + nb_words) * sizeof(uint64_t));
+    TCGTemp **o = tcg_malloc((prev_outs + nb_outs) * sizeof(TCGTemp *));
+    TCGTemp **i = tcg_malloc((prev_ins + nb_ins) * sizeof(TCGTemp *));
+    unsigned no = 0, ni = 0;
+    TCGOp *op;
+
+    g_assert(tcg_rich_gadget(prev));
+    memcpy(all, (const uint64_t *)prev->args[1],
+           prev_words * sizeof(uint64_t));
+    memcpy(all + prev_words, words, nb_words * sizeof(uint64_t));
+    for (unsigned k = 0; k < prev_outs; k++) {
+        o[no++] = arg_temp(prev->args[first + k]);
+    }
+    for (unsigned k = 0; k < nb_outs; k++) {
+        o[no++] = outs[k];
+    }
+    for (unsigned k = 0; k < prev_ins; k++) {
+        i[ni++] = arg_temp(prev->args[first + prev_outs + k]);
+    }
+    for (unsigned k = 0; k < nb_ins; k++) {
+        i[ni++] = ins[k];
+    }
+    tcg_gen_rich_br(gadget, all, prev_words + nb_words, l, jumps,
+                    o, no, i, ni);
+    op = tcg_last_op();
+    QTAILQ_REMOVE(&tcg_ctx->ops, op, link);
+    QTAILQ_INSERT_BEFORE(prev, op, link);
+    tcg_op_remove(tcg_ctx, prev);
+}
+#endif
+
 void tcg_gen_plugin_cb(unsigned from)
 {
     tcg_gen_op1(INDEX_op_plugin_cb, 0, from);

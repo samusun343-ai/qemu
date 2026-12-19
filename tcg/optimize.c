@@ -28,6 +28,8 @@
 #include "qemu/interval-tree.h"
 #include "tcg/tcg-op-common.h"
 #include "tcg-internal.h"
+#include "tcg/hybrid.h"
+#include "tcg/rcg.h"
 #include "tcg-has.h"
 
 
@@ -1566,6 +1568,28 @@ static bool fold_call(OptContext *ctx, TCGOp *op)
     return true;
 }
 
+#ifdef TCG_HAVE_RCG
+/*
+ * An RCG gadget writes env and guest memory directly: forget what is known
+ * of the globals it writes and of env's memory copies, and merge no barrier
+ * across it.
+ */
+static void fold_rich(OptContext *ctx, TCGOp *op)
+{
+    for (int i = 0; i < TCGOP_RICHO(op); i++) {
+        TCGTemp *ts = arg_temp(op->args[TCGOP_RICH_FIRST(op) + i]);
+
+        init_ts_info(ctx, ts);
+        reset_ts(ctx, ts);
+    }
+    remove_mem_copy_all(ctx);
+    ctx->prev_mb = NULL;
+    if (op->opc == INDEX_op_rich_br) {
+        finish_bb(ctx);
+    }
+}
+#endif
+
 static bool fold_cmp_vec(OptContext *ctx, TCGOp *op)
 {
     /* Canonicalize the comparison to put immediate second. */
@@ -3044,6 +3068,12 @@ static bool fold_xor(OptContext *ctx, TCGOp *op)
     return fold_masks_zos(ctx, op, z_mask, o_mask, s_mask);
 }
 
+/*
+ * Whether loads and stores relative to env are folded into moves of the
+ * values last stored there. FIXME: this breaks TCTI.
+ */
+#define fold_mem_copies (!tcg_tcti_active())
+
 /* Propagate constants and copies, fold constant expressions. */
 void tcg_optimize(TCGContext *s)
 {
@@ -3073,6 +3103,12 @@ void tcg_optimize(TCGContext *s)
             fold_call(&ctx, op);
             continue;
         }
+#ifdef TCG_HAVE_RCG
+        if (opc == INDEX_op_rich || opc == INDEX_op_rich_br) {
+            fold_rich(&ctx, op);
+            continue;
+        }
+#endif
 
         def = &tcg_op_defs[opc];
         init_arguments(&ctx, op, def->nb_oargs + def->nb_iargs);
@@ -3163,16 +3199,19 @@ void tcg_optimize(TCGContext *s)
 #if !defined(CONFIG_TCG_THREADED_INTERPRETER) /* FIXME: this breaks TCTI */
         case INDEX_op_ld:
         case INDEX_op_ld_vec:
-            done = fold_tcg_ld_memcopy(&ctx, op);
+            done = fold_mem_copies ? fold_tcg_ld_memcopy(&ctx, op)
+                                   : finish_folding(&ctx, op);
             break;
         case INDEX_op_st8:
         case INDEX_op_st16:
         case INDEX_op_st32:
-            done = fold_tcg_st(&ctx, op);
+            done = fold_mem_copies ? fold_tcg_st(&ctx, op)
+                                   : finish_folding(&ctx, op);
             break;
         case INDEX_op_st:
         case INDEX_op_st_vec:
-            done = fold_tcg_st_memcopy(&ctx, op);
+            done = fold_mem_copies ? fold_tcg_st_memcopy(&ctx, op)
+                                   : finish_folding(&ctx, op);
             break;
 #endif
         case INDEX_op_mb:

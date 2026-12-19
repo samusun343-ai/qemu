@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "tcg/tcg.h"
+#include "tcg/hybrid.h"
 #include "tcg/tcg-temp-internal.h"
 #include "tcg/tcg-op-common.h"
 #include "tcg/tcg-mo.h"
@@ -114,8 +115,27 @@ static void gen_st_i64(TCGv_i64 v, TCGTemp *addr, MemOpIdx oi)
     gen_ldst1(INDEX_op_qemu_st, TCG_TYPE_I64, tcgv_i64_temp(v), addr, oi);
 }
 
+/*
+ * Acquire loads and release stores keep every pair of accesses in order
+ * except a store followed by a load, so they can stand in for the barriers
+ * whenever the guest does not require that order too -- as for x86's TSO.
+ * They are stronger than a guest asking for less, which is still correct.
+ * The decision is per context, so that the backend reaches the same one
+ * for each access, and for its slow paths.
+ */
+bool tcg_ldst_ordered(TCGContext *s)
+{
+    TCGBar mo = s->guest_mo & ~TCG_TARGET_DEFAULT_MO;
+
+    return TCG_TARGET_HAS_ordered_ldst && tcg_tcti_ordered && mo &&
+           !(mo & TCG_MO_ST_LD);
+}
+
 static void tcg_gen_req_mo(TCGBar type)
 {
+    if (tcg_ldst_ordered(tcg_ctx)) {
+        return;
+    }
     type &= tcg_ctx->guest_mo;
     type &= ~TCG_TARGET_DEFAULT_MO;
     if (type) {
@@ -123,15 +143,29 @@ static void tcg_gen_req_mo(TCGBar type)
     }
 }
 
+#ifdef TCG_HAVE_RCG
+bool tcg_gen_rich_mo(TCGBar type)
+{
+    tcg_gen_req_mo(type);
+    return tcg_ldst_ordered(tcg_ctx);
+}
+#endif
+
 static TCGTemp *tci_extend_addr(TCGTemp *addr)
 {
-#ifdef CONFIG_TCG_INTERPRETER
+#if defined(CONFIG_TCG_INTERPRETER) || defined(CONFIG_TCG_THREADED_INTERPRETER) \
+    || defined(CONFIG_TCG_HYBRID_RUNTIME)
     /*
      * 64-bit interpreter requires 64-bit addresses.
      * Compare to the extension performed by tcg_out_{ld,st}_helper_args
      * for native code generation.
      */
-    if (tcg_ctx->addr_type == TCG_TYPE_I32) {
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+    bool interpreted = tcg_tcti_active();
+#else
+    bool interpreted = true;
+#endif
+    if (interpreted && tcg_ctx->addr_type == TCG_TYPE_I32) {
         TCGv_i64 temp = tcg_temp_ebb_new_i64();
         tcg_gen_extu_i32_i64(temp, temp_tcgv_i32(addr));
         return tcgv_i64_temp(temp);

@@ -331,6 +331,14 @@ struct TCGOp {
 #define TCGOP_CALLI(X)    (X)->param1
 #define TCGOP_CALLO(X)    (X)->param2
 
+/*
+ * rich and rich_br: how many globals the op writes and reads, and the index
+ * of the first, after its constant args.
+ */
+#define TCGOP_RICHO(X)    ((X)->param1)
+#define TCGOP_RICHI(X)    ((X)->param2)
+#define TCGOP_RICH_FIRST(X)  (tcg_op_defs[(X)->opc].nb_cargs)
+
 #define TCGOP_TYPE(X)     (X)->param1
 #define TCGOP_FLAGS(X)    (X)->param2
 #define TCGOP_VECE(X)     (X)->param2
@@ -625,6 +633,85 @@ void tcg_region_reset_all(void);
 
 size_t tcg_code_size(void);
 size_t tcg_code_capacity(void);
+
+/*
+ * Hands the unused tail of the code buffer back to the system.
+ *
+ * Call only from a tb flush, with the machine quiesced.
+ */
+void tctish_release_unused(void);
+
+/*
+ * The flush half of a shrink, which lives in accel/tcg because that is where
+ * CPUState and tb_flush() are. Init creates the bottom half; the request may
+ * come from any thread, which is precisely why it is a bottom half.
+ */
+void tctish_flush_init(void);
+void tctish_request_flush(void);
+
+/*
+ * The code cache as tctiSH's app process sees it. Fetched with dlsym() from the
+ * QEMU framework, which is why these are plain C with no QEMU types in sight.
+ */
+size_t tctish_code_cache_total(void);
+size_t tctish_code_cache_usable(void);
+size_t tctish_code_cache_used(void);
+bool tctish_code_cache_can_grow(void);
+bool tctish_code_cache_needs_debugger(void);
+size_t tctish_code_cache_grow(size_t target);
+size_t tctish_code_cache_shrink(size_t target);
+bool tctish_code_cache_release_all(void);
+bool tctish_code_cache_release_all_outstanding(void);
+bool tctish_code_cache_needs_preparing(void);
+/* Also in system/runstate.h, for the monitor. */
+bool tctish_code_cache_may_run(void);
+size_t tctish_code_cache_released(void);
+size_t tctish_code_cache_release_attempts(void);
+int tctish_code_cache_release_errno(void);
+int tctish_code_cache_release_errno_rx(void);
+
+/*
+ * The backend as the app sees it, in a hybrid of TCTI and native code
+ * (--enable-tcg-hybrid=runtime); any other build has one backend and cannot
+ * switch. Fetched with dlsym() like the code cache's, and safe to call as soon
+ * as the library is open: before TCG is up, the ones that act refuse, and
+ * is_tcti means nothing yet -- tctish_code_cache_total() is 0 until it does.
+ *
+ *  - prepare_native maps the native backend's code buffer, and when blessing
+ *    has the attached debugger prepare it, while the guest runs on: 1 if it
+ *    did, 2 if that was done already, 0 if it could not be.
+ *  - native_ready says whether that buffer is mapped and prepared, so that a
+ *    switch to native code needs no debugger.
+ *  - release_native gives the native backend's buffer back while TCTI is
+ *    in use, so that the next prepare_native maps and prepares it again --
+ *    when blessing, with the debugger -- rather than finding it parked as it
+ *    was left. False if it could not, or native code is in use.
+ *  - switch asks for a switch, which happens in safe work, preparing first
+ *    if prepare_native has not. Watch switches() move, then read is_tcti()
+ *    for where the VM is now.
+ *  - last_error says why the last preparation or switch failed, or NULL; the
+ *    caller frees it with free().
+ */
+bool tctish_backend_is_tcti(void);
+int tctish_backend_prepare_native(void);
+bool tctish_backend_native_ready(void);
+bool tctish_backend_release_native(void);
+bool tctish_backend_switch(bool tcti);
+size_t tctish_backend_switches(void);
+char *tctish_backend_last_error(void);
+
+/*
+ * RCG (see tcg/rcg.h) while the VM runs, for the app (exported in
+ * system/qemu.symbols) and the monitor's tcg_rcg:
+ *  - rcg_set turns it on or off within milliseconds, and returns false if
+ *    TCG is not up yet. Under TCTI this discards all translated code; under
+ *    native code it applies from the next switch to TCTI.
+ *  - rcg_enabled says whether it is on. It changes when rcg_set takes
+ *    effect, not when it is called.
+ * Without TCTI, both return false.
+ */
+bool tctish_rcg_set(bool on);
+bool tctish_rcg_enabled(void);
 
 /**
  * tcg_tb_insert:
@@ -937,6 +1024,7 @@ static inline size_t tcg_current_code_size(TCGContext *s)
 #if defined(CONFIG_TCG_INTERPRETER) || defined(CONFIG_TCG_THREADED_INTERPRETER)
 uintptr_t tcg_qemu_tb_exec(CPUArchState *env, const void *tb_ptr);
 #else
+/* In the run-time hybrid, the prologue's or TCTI's, as the backend is. */
 typedef uintptr_t tcg_prologue_fn(CPUArchState *env, const void *tb_ptr);
 extern tcg_prologue_fn *tcg_qemu_tb_exec;
 #endif

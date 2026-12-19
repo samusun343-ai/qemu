@@ -34,6 +34,14 @@ extern TCGContext **tcg_ctxs;
 extern unsigned int tcg_cur_ctxs;
 extern unsigned int tcg_max_ctxs;
 
+/*
+ * Held to change tcg_ctxs[] or to walk it handing out regions; see
+ * tcg_register_thread(). Taken before region.lock, never after.
+ */
+void tcg_ctxs_lock(void);
+void tcg_ctxs_unlock(void);
+void tcg_region_reset_all__locked(void);
+
 #ifdef CONFIG_USER_ONLY
 #define tcg_use_softmmu false
 #else
@@ -41,6 +49,9 @@ extern unsigned int tcg_max_ctxs;
 #endif
 
 void tcg_region_init(size_t tb_size, int splitwx, unsigned max_threads);
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+void tcg_region_hybrid_switch(void);
+#endif
 bool tcg_region_alloc(TCGContext *s);
 void tcg_region_thread_initial_alloc(TCGContext *s);
 void tcg_region_prologue_set(TCGContext *s);
@@ -99,6 +110,13 @@ TCGOp *tcg_op_insert_before(TCGContext *s, TCGOp *op,
                             TCGOpcode, TCGType, unsigned nargs);
 TCGOp *tcg_op_insert_after(TCGContext *s, TCGOp *op,
                            TCGOpcode, TCGType, unsigned nargs);
+
+/*
+ * Whether guest loads and stores are to be emitted as ordered accesses,
+ * every load an acquire and every store a release, instead of behind the
+ * barriers tcg_gen_req_mo() would otherwise put before them.
+ */
+bool tcg_ldst_ordered(TCGContext *s);
 
 /*
  * For a binary opcode OP, return true if the second input operand allows IMM.

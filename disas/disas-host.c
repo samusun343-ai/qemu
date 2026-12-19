@@ -7,6 +7,7 @@
 #include "disas/disas.h"
 #include "disas/capstone.h"
 #include "disas-internal.h"
+#include "tcg/hybrid.h"
 
 
 /*
@@ -44,6 +45,8 @@ static void initialize_debug_host(CPUDebug *s)
 #endif
 #if defined(CONFIG_TCG_INTERPRETER)
     s->info.print_insn = print_insn_tci;
+#elif defined(CONFIG_TCG_THREADED_INTERPRETER)
+    s->info.print_insn = print_insn_tcti;
 #elif defined(__x86_64__)
     s->info.mach = bfd_mach_x86_64;
     s->info.cap_arch = CS_ARCH_X86;
@@ -62,7 +65,13 @@ static void initialize_debug_host(CPUDebug *s)
 #error unsupported RISC-V ABI
 #endif
 #elif defined(__aarch64__)
-    s->info.cap_arch = CS_ARCH_ARM64;
+    if (tcg_tcti_active()) {
+#ifdef CONFIG_TCG_HYBRID_RUNTIME
+        s->info.print_insn = print_insn_tcti;
+#endif
+    } else {
+        s->info.cap_arch = CS_ARCH_ARM64;
+    }
 #elif defined(__alpha__)
     s->info.print_insn = print_insn_alpha;
 #elif defined(__sparc__)

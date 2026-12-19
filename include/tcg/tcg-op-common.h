@@ -9,6 +9,7 @@
 #define TCG_TCG_OP_COMMON_H
 
 #include "tcg/tcg.h"
+#include "tcg/rcg.h"
 #include "exec/helper-proto-common.h"
 #include "exec/helper-gen-common.h"
 
@@ -44,6 +45,111 @@ static inline void tcg_gen_insn_start(uint64_t pc, uint64_t a1,
 void gen_set_label(TCGLabel *l);
 void tcg_gen_br(TCGLabel *l);
 void tcg_gen_mb(TCGBar);
+
+#ifdef TCG_HAVE_RCG
+/* The gadget may raise an exception: every global must be in memory. */
+#define TCG_RICH_MAY_FAULT  1
+
+/**
+ * tcg_gen_rich() - output an RCG gadget
+ * @gadget: the gadget
+ * @words: its operand words, which are copied
+ * @nb_words: how many
+ * @flags: TCG_RICH_*
+ * @outs: the globals it writes whole, in env, of any type
+ * @nb_outs: how many
+ * @ins: the globals it reads, in env, including any of @outs it reads or
+ *       writes only part of
+ * @nb_ins: how many
+ *
+ * The gadget does a whole guest instruction. It touches no globals but
+ * those listed, which must be direct, and clobbers the registers a helper
+ * call does. With TCG_RICH_MAY_FAULT, before the last point at which it
+ * may fault it writes no global and no guest memory except what TCG's ops
+ * would also have written by then, such as the low half of a 32-byte
+ * store, which the instruction writes again when retried. A fault then
+ * leaves the guest as TCG's would. Call only while tcg_rcg_active().
+ */
+void tcg_gen_rich(const void *gadget, const uint64_t *words,
+                  unsigned nb_words, unsigned flags,
+                  TCGTemp **outs, unsigned nb_outs,
+                  TCGTemp **ins, unsigned nb_ins);
+
+/**
+ * tcg_gen_rich_mo() - order guest memory for an RCG gadget
+ * @type: the TCG_MO_* that TCG ops for the gadget's accesses would need
+ *
+ * Emits the barrier TCG would emit before those accesses and returns
+ * false. Where tcg_ldst_ordered() holds, TCTI uses acquire loads and
+ * release stores instead: this emits nothing and returns true, and the
+ * caller must use the gadget's ordered twin. Either way, a gadget with
+ * more than one access must order them among themselves as TCG's barriers
+ * between them would. The exception is the two 16-byte halves of a 32-byte
+ * access: TCG orders them, but x86 does not promise that, so one LDP or STP
+ * may do both.
+ */
+bool tcg_gen_rich_mo(TCGBar type);
+
+/**
+ * tcg_gen_rich_br() - output an RCG gadget that may branch
+ * @gadget: the gadget
+ * @words: its operand words, which are copied
+ * @nb_words: how many
+ * @l: the label it branches to if its condition holds
+ * @jumps: the jumps gadget, which also jumps each way, or NULL
+ * @outs: the globals it writes, as for tcg_gen_rich()
+ * @nb_outs: how many
+ * @ins: the globals it reads, as for tcg_gen_rich()
+ * @nb_ins: how many
+ *
+ * As tcg_gen_rich() with no flags, but the gadget may branch to @l, so it
+ * ends a basic block as brcond does: every global is synced before it. It
+ * must not raise an exception, except as tcg_gen_rich_br_join() allows.
+ *
+ * TCTI may emit @jumps instead when the code at @l and the code after this
+ * op both start with an addi_env_goto_tb gadget: an add of a constant to a
+ * global, then a goto_tb. @jumps takes the same words, and does the branch
+ * and that gadget's work for the way it goes in one dispatch.
+ */
+void tcg_gen_rich_br(const void *gadget, const uint64_t *words,
+                     unsigned nb_words, TCGLabel *l, const void *jumps,
+                     TCGTemp **outs, unsigned nb_outs,
+                     TCGTemp **ins, unsigned nb_ins);
+
+/**
+ * tcg_rich_gadget() - the gadget of a rich op
+ * @op: an op, or NULL
+ *
+ * Returns @op's gadget if @op is a rich op (not rich_br), else NULL.
+ */
+const void *tcg_rich_gadget(TCGOp *op);
+
+/**
+ * tcg_gen_rich_br_join() - output an RCG gadget that may branch, in place
+ * of an earlier rich op
+ * @prev: a rich op
+ * @gadget, @words, @nb_words, @l, @jumps, @outs, @nb_outs, @ins, @nb_ins:
+ *       as for tcg_gen_rich_br()
+ *
+ * As tcg_gen_rich_br(), but @gadget and @jumps first do @prev's work, and
+ * @prev is removed. They take @prev's words, then @words. The op writes
+ * @prev's outputs and @outs, and reads @prev's inputs and @ins. Nothing
+ * emitted between @prev and this call may read or write those globals,
+ * apart from discards.
+ *
+ * The op takes @prev's place, so it belongs to @prev's instruction and runs
+ * before the ops that followed @prev, such as discards. If @prev has
+ * TCG_RICH_MAY_FAULT, the op may fault as @prev may. Before the last point
+ * at which it may fault, it writes only what @prev may write before it
+ * faults, and every global is synced before it, so a fault leaves the
+ * guest as a fault in @prev would.
+ */
+void tcg_gen_rich_br_join(TCGOp *prev, const void *gadget,
+                          const uint64_t *words, unsigned nb_words,
+                          TCGLabel *l, const void *jumps,
+                          TCGTemp **outs, unsigned nb_outs,
+                          TCGTemp **ins, unsigned nb_ins);
+#endif
 
 /**
  * tcg_gen_exit_tb() - output exit_tb TCG operation
