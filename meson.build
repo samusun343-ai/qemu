@@ -4493,11 +4493,6 @@ foreach target : target_dirs
   endforeach
 
   if get_option('shared_lib')
-    if target.endswith('-softmmu')
-      # qemu_main/main live in the shared library so that the framework
-      # is self-contained; the executable is a thin launcher.
-      arch_srcs += files('system/main.c')
-    endif
     build_lib_args = {
       'target_type': 'shared_library',
       'install': true,
@@ -4526,7 +4521,7 @@ foreach target : target_dirs
     execs = [{
       'name': 'qemu-system-' + target_name,
       'win_subsystem': 'console',
-      'sources': get_option('shared_lib') ? [main_rs] : [main_rs, files('system/main.c')],
+      'sources': [main_rs, files('system/main.c')],
       'dependencies': [sdl, target_stubs, coref]
     }]
     if host_os == 'windows' and (sdl.found() or gtk.found())
