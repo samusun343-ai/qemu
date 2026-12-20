@@ -62,6 +62,8 @@ TCG_HYBRID_QUIET_END
 
 #undef TCG_AREG0
 #undef TCG_REG_CALL_STACK   /* aarch64's tcg-target.c.inc defines it */
+/* Differ on ELF hosts (EVEN native, NORMAL in TCTI); restored below. */
+#undef TCG_TARGET_CALL_ARG_I128
 
 /* TCTI. */
 
@@ -90,6 +92,13 @@ TCG_HYBRID_QUIET_END
 #undef TCG_REG_CALL_STACK
 #define TCG_AREG0           (tcg_tcti_active() ? TCG_REG_R14 : TCG_REG_X19)
 #define TCG_REG_CALL_STACK  (tcg_tcti_active() ? TCG_REG_R15 : TCG_REG_SP)
+#undef TCG_TARGET_CALL_ARG_I128
+#ifdef CONFIG_DARWIN
+#define TCG_TARGET_CALL_ARG_I128  TCG_CALL_ARG_NORMAL
+#else
+#define TCG_TARGET_CALL_ARG_I128 \
+    (tcg_tcti_active() ? TCG_CALL_ARG_NORMAL : TCG_CALL_ARG_EVEN)
+#endif
 
 #include "tcg-hybrid-dispatch.c.inc"
 
@@ -117,6 +126,12 @@ TCG_HYBRID_QUIET_END
 #undef TCG_REG_CALL_STACK
 #define TCG_AREG0           TCG_REG_X19
 #define TCG_REG_CALL_STACK  TCG_REG_SP
+#undef TCG_TARGET_CALL_ARG_I128
+#ifdef CONFIG_DARWIN
+#define TCG_TARGET_CALL_ARG_I128  TCG_CALL_ARG_NORMAL
+#else
+#define TCG_TARGET_CALL_ARG_I128  TCG_CALL_ARG_EVEN
+#endif
 #endif
 
 #undef TCG_HYBRID_RENAME_AA64
